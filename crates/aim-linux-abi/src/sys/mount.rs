@@ -16,7 +16,11 @@
 //! host directory has the kernel's top-level mount points, including
 //! `/sys/fs`, and `sysfs_create_mount_point` for bpffs at
 //! `/sys/fs/bpf`. `mount` of fstype `bpf` installs an empty bpffs on
-//! that existing directory. A path that is not a directory is
+//! that existing directory. `mount` of `cgroup2`, `cgroup`, or the
+//! legacy `cpuset` fstype installs the hierarchy this layer implements
+//! (`docs/cgroups.md`): v2 has no resource controller, and v1 is only
+//! `cpu`, `cpuset`, and `blkio`. A missing path is not created here.
+//! A path that is not a directory is
 //! `ENOTDIR`, and a missing path is `ENOENT`. A remount names the
 //! filesystem that is already mounted.
 
@@ -207,6 +211,81 @@ fn record_tmpfs(guest: &str, dir: &std::path::Path, uid: u32, gid: u32, mode: u3
     );
 }
 
+/// Mount data, or empty when the pointer is null. `memory_recursiveprot`
+/// and any other cgroup2 option need a controller this layer does not
+/// implement. Init retries the v2 mount with a null data pointer.
+fn mount_data(a: &[u64; 6]) -> Result<Vec<u8>, i64> {
+    if a[4] == 0 {
+        return Ok(Vec::new());
+    }
+    super::user_memory::read_cstr(a[4], 4096).map_err(|error| -(error as i64))
+}
+
+fn mount_cgroup2(a: &[u64; 6], target: &vfs::Resolved) -> Result<(), i64> {
+    if !mount_data(a)?.is_empty() {
+        return Err(-(EINVAL as i64));
+    }
+    let dir = fresh_cgroup_dir()?;
+    if let Err(error) = aim_storage::cgroup_v2::populate(&dir, true) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(io_errno(error));
+    }
+    install_cgroup(&target.guest, dir, "cgroup2")
+}
+
+fn mount_cgroup_v1(a: &[u64; 6], target: &vfs::Resolved) -> Result<(), i64> {
+    let data = mount_data(a)?;
+    let text = std::str::from_utf8(&data).map_err(|_| -(EINVAL as i64))?;
+    let mut controller = None;
+    for part in text.split(',').filter(|part| !part.is_empty()) {
+        let key = part.split('=').next().unwrap_or(part);
+        if matches!(key, "noprefix" | "clone_children" | "release_agent") {
+            continue;
+        }
+        let Some(found) = aim_storage::cgroup_v1::Controller::from_name(key) else {
+            return Err(-(ENODEV as i64));
+        };
+        if controller.replace(found).is_some() {
+            return Err(-(EINVAL as i64));
+        }
+    }
+    let Some(controller) = controller else {
+        return Err(-(ENODEV as i64));
+    };
+    mount_cgroup_controller(controller, target)
+}
+
+fn mount_cgroup_controller(
+    controller: aim_storage::cgroup_v1::Controller,
+    target: &vfs::Resolved,
+) -> Result<(), i64> {
+    let dir = fresh_cgroup_dir()?;
+    if let Err(error) = aim_storage::cgroup_v1::populate(controller, &dir, None) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(io_errno(error));
+    }
+    install_cgroup(&target.guest, dir, &controller.map_kind())
+}
+
+fn fresh_cgroup_dir() -> Result<PathBuf, i64> {
+    let (dir, _, _, _) = tmpfs_dir(&[])?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).map_err(io_errno)?;
+    Ok(dir)
+}
+
+fn install_cgroup(guest: &str, dir: PathBuf, fstype: &str) -> Result<(), i64> {
+    if let Err(error) = vfs::add_mount(guest, dir.clone(), Area::Writable, "none", fstype) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(-(error as i64));
+    }
+    Ok(())
+}
+
+fn io_errno(error: std::io::Error) -> i64 {
+    -(crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
+}
+
 pub fn mount(a: [u64; 6]) -> i64 {
     match do_mount(a) {
         Ok(()) => 0,
@@ -356,6 +435,11 @@ fn do_mount(a: [u64; 6]) -> Result<(), i64> {
                 .map_err(|error| -(error as i64))?;
             Ok(())
         }
+        b"cgroup2" => mount_cgroup2(&a, &target),
+        b"cgroup" => mount_cgroup_v1(&a, &target),
+        // `MountV1CgroupController` mounts cpuset with fstype `cpuset`
+        // and no options. The hierarchy is still `cgroup:cpuset`.
+        b"cpuset" => mount_cgroup_controller(aim_storage::cgroup_v1::Controller::Cpuset, &target),
         b"ext4" => {
             let source = super::guest_cstr(a[0]).map_err(|error| -(error as i64))?;
             let source = std::str::from_utf8(&source).map_err(|_| -(EINVAL as i64))?;
@@ -1805,6 +1889,107 @@ mod tests {
             );
         }
         assert_eq!(vfs::remove_mount("/sys/fs/bpf"), Ok(true));
+        assert_eq!(vfs::remove_mount("/sys"), Ok(true));
+        let _ = std::fs::remove_dir_all(&image_sys);
+    }
+
+    /// SetupCgroups mounts cgroup2 on a directory it creates. Before that
+    /// mount, `/sys/fs/cgroup` is not a cgroup root. The mount installs the
+    /// hierarchy this layer implements. A controller that is not implemented
+    /// does not mount.
+    #[test]
+    fn a_cgroup2_mount_is_the_openable_cgroup_root() {
+        let (_view, _root) = vfs::test_view();
+        let image_sys = vfs::root().join("sys");
+        std::fs::create_dir_all(&image_sys).unwrap();
+        let (source, sys, sysfs) = (at("sysfs"), at("/sys"), at("sysfs"));
+        assert_eq!(mount([p(&source), p(&sys), p(&sysfs), 0, 0, 0]), 0);
+        let cgroup = at("/sys/fs/cgroup");
+        let (host, area) = vfs::lookup("/sys/fs/cgroup");
+        assert_eq!(area, Area::Kernfs);
+        assert!(!host.exists());
+        let at_fd = LINUX_AT_FDCWD as u64;
+        assert_eq!(
+            super::super::fs::openat([at_fd, p(&cgroup), 0, 0, 0, 0]),
+            -(ENOENT as i64)
+        );
+        mkdir("/sys/fs/cgroup", 0o755, 0);
+        assert_ne!(vfs::fstype("/sys/fs/cgroup").as_deref(), Some("cgroup2"));
+        let procs = at("/sys/fs/cgroup/cgroup.procs");
+        assert_eq!(
+            super::super::fs::openat([at_fd, p(&procs), 0, 0, 0, 0]),
+            -(ENOENT as i64)
+        );
+        let (none, fstype, flags) = (at("none"), at("cgroup2"), 2 | 4 | 8);
+        let memory_opt = at("memory_recursiveprot");
+        assert_eq!(
+            mount([p(&none), p(&cgroup), p(&fstype), flags, p(&memory_opt), 0]),
+            -(EINVAL as i64)
+        );
+        assert_eq!(mount([p(&none), p(&cgroup), p(&fstype), flags, 0, 0]), 0);
+        assert_eq!(vfs::fstype("/sys/fs/cgroup").as_deref(), Some("cgroup2"));
+        let (host, area) = vfs::lookup("/sys/fs/cgroup");
+        assert_eq!(area, Area::Writable);
+        assert!(host.join("cgroup.procs").is_file());
+        assert!(!host.join("cgroup.freeze").exists());
+        assert_eq!(
+            std::fs::read_to_string(host.join("cgroup.controllers")).unwrap(),
+            ""
+        );
+        let fd = super::super::fs::openat([at_fd, p(&cgroup), 0, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        unsafe { libc::close(fd as i32) };
+        let fd = super::super::fs::openat([at_fd, p(&procs), 0, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        unsafe { libc::close(fd as i32) };
+
+        mkdir("/data/memcg", 0o755, 0);
+        let (mem_path, cgroup_fs, memory) = (at("/data/memcg"), at("cgroup"), at("memory"));
+        assert_eq!(
+            mount([
+                p(&none),
+                p(&mem_path),
+                p(&cgroup_fs),
+                flags,
+                p(&memory),
+                0
+            ]),
+            -(ENODEV as i64)
+        );
+        mkdir("/data/cpuctl", 0o755, 0);
+        let (cpu_path, cpu) = (at("/data/cpuctl"), at("cpu"));
+        assert_eq!(
+            mount([p(&none), p(&cpu_path), p(&cgroup_fs), flags, p(&cpu), 0]),
+            0
+        );
+        assert_eq!(vfs::fstype("/data/cpuctl").as_deref(), Some("cgroup:cpu"));
+        assert!(vfs::lookup("/data/cpuctl/cgroup.procs").0.is_file());
+        let text = match super::super::procfs::node("/proc/cgroups") {
+            Some(super::super::procfs::Node::File(bytes)) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("/proc/cgroups is not a procfs file"),
+        };
+        assert!(text.contains("cpu\t2\t1\t1\n"), "{text}");
+        assert!(text.contains("blkio\t0\t1\t1\n"), "{text}");
+        assert!(!text.contains("memory"));
+        mkdir("/data/cpuctl/bg", 0o755, 0);
+        let text = match super::super::procfs::node("/proc/cgroups") {
+            Some(super::super::procfs::Node::File(bytes)) => String::from_utf8(bytes).unwrap(),
+            _ => panic!("/proc/cgroups is not a procfs file"),
+        };
+        assert!(text.contains("cpu\t2\t2\t1\n"), "{text}");
+
+        mkdir("/data/cpuset", 0o755, 0);
+        let (set_path, cpuset) = (at("/data/cpuset"), at("cpuset"));
+        assert_eq!(
+            mount([p(&none), p(&set_path), p(&cpuset), flags, 0, 0]),
+            0
+        );
+        assert_eq!(vfs::fstype("/data/cpuset").as_deref(), Some("cgroup:cpuset"));
+        assert!(vfs::lookup("/data/cpuset/cgroup.procs").0.is_file());
+
+        assert_eq!(vfs::remove_mount("/data/cpuset"), Ok(true));
+        assert_eq!(vfs::remove_mount("/data/cpuctl"), Ok(true));
+        assert_eq!(vfs::remove_mount("/sys/fs/cgroup"), Ok(true));
         assert_eq!(vfs::remove_mount("/sys"), Ok(true));
         let _ = std::fs::remove_dir_all(&image_sys);
     }

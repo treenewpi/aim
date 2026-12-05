@@ -920,6 +920,23 @@ start 20:18:02.602 Asia/Kuala_Lumpur / 21:18:02.602 JST (the meta
 21:28:13 JST is the end), elapsed 610.398s, init pid 18768 exit=None,
 still running at the 600s bound. `/` lookup is not completed. This is
 not a boot.
+The same `7f1196c` guest log identifies the netd signal 6 caller. This is
+not a new remasure, and the counts above are unchanged. L18166 is
+`processing action (SetupCgroups)`. L18170–18172
+`faccessat("/proc/cgroups", F_OK)` returns `ENOENT`, and the linux-trace
+is `area=image` because `/proc/cgroups` was not a procfs node. L18174 kmsg
+is `Cgroups support in kernel is not enabled`, so init never mounts
+`/sys/fs/cgroup`. The first netd pid 18819 then `openat("/sys/fs/cgroup")`
+returns `ENOENT` at L883663–883668 (`area=kernfs`) and `rt_tgsigqueueinfo`
+sends signal 6 to itself. That open is once on each of the 117 netd pids
+that received signal 6. `vendor.bluetooth-1-1` pid 18837 signal 6 at
+L1086497 did not open `/sys/fs/cgroup` and is not this chain. `/proc/cgroups`
+is now a procfs file of the v1 controllers this layer implements (`blkio`,
+`cpu`, `cpuset`). `mount` of `cgroup2` installs that hierarchy, and `mount`
+of `cgroup` or `cpuset` installs a v1 hierarchy this layer implements. A
+controller that is not implemented does not mount. This has not been
+remeasured. Broken pipe, keystore2, and `/` lookup stay as the paragraph
+above left them. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

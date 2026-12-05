@@ -1412,6 +1412,48 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
     })
 }
 
+/// `/proc/cgroups` (`proc_cgroupstats_show`). Only the v1 controllers this
+/// layer implements are lines. A controller that is not mounted reports
+/// hierarchy 0, the way an unattached subsystem does. cgroup2 is not a
+/// subsystem in this file, and there is no memory controller.
+fn proc_cgroups() -> Vec<u8> {
+    use aim_storage::cgroup_v1::Controller;
+    let mounted = vfs::cgroup_v1_hierarchies();
+    let mut out = b"#subsys_name\thierarchy\tnum_cgroups\tenabled\n".to_vec();
+    for controller in Controller::ALL {
+        let (hierarchy, groups) = mounted
+            .iter()
+            .find(|(mounted_controller, _)| *mounted_controller == controller)
+            .map(|(_, root)| (controller.hierarchy_id(), cgroup_group_count(root)))
+            .unwrap_or((0, 1));
+        out.extend(
+            format!(
+                "{}\t{hierarchy}\t{groups}\t1\n",
+                controller.name()
+            )
+            .into_bytes(),
+        );
+    }
+    out
+}
+
+/// Groups in a mounted hierarchy, including its root (`nr_cgrps`).
+fn cgroup_group_count(root: &std::path::Path) -> u32 {
+    fn walk(dir: &std::path::Path) -> u32 {
+        let mut count = 1u32;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return count;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                count = count.saturating_add(walk(&entry.path()));
+            }
+        }
+        count
+    }
+    walk(root)
+}
+
 /// The synthesized node at a normalized guest path under /proc or /sys.
 pub fn node(guest: &str) -> Option<Node> {
     node_listed(guest, true)
@@ -1445,6 +1487,7 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                     ("thread-self", dir::DT_LNK),
                     ("config.gz", dir::DT_REG),
                     ("cpuinfo", dir::DT_REG),
+                    ("cgroups", dir::DT_REG),
                     ("filesystems", dir::DT_REG),
                     ("loadavg", dir::DT_REG),
                     ("meminfo", dir::DT_REG),
@@ -1491,9 +1534,11 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                 )
                 .into_bytes(),
             ),
-            "filesystems" => {
-                Node::File(b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tbpf\n\text4\n".to_vec())
-            }
+            "cgroups" if tail.is_empty() => Node::File(proc_cgroups()),
+            "filesystems" => Node::File(
+                b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tbpf\nnodev\tcgroup\nnodev\tcgroup2\n\text4\n"
+                    .to_vec(),
+            ),
             "pressure" => return pressure_node(tail),
             "sys" => return sys_node(tail),
             n => {
@@ -2849,6 +2894,75 @@ pub fn is_self_exe(path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `/proc/cgroups` is a procfs file of the v1 controllers this layer
+    /// implements. The image does not answer it, and once `/proc` is the
+    /// kernfs mount the lookup stays on that mount.
+    #[test]
+    fn proc_cgroups_is_a_procfs_file_of_the_implemented_controllers() {
+        let (_view, root) = crate::vfs::test_view();
+        let image = crate::vfs::root().join("proc/cgroups");
+        assert!(!image.exists());
+        let proc_host = root.join("run/kernfs-proc");
+        std::fs::create_dir_all(&proc_host).unwrap();
+        crate::vfs::add_mount(
+            "/proc",
+            proc_host.clone(),
+            crate::vfs::Area::Kernfs,
+            "proc",
+            "proc",
+        )
+        .unwrap();
+        let (host, area) = crate::vfs::lookup("/proc/cgroups");
+        assert_eq!(area, crate::vfs::Area::Kernfs);
+        assert!(host.starts_with(&proc_host));
+        assert_ne!(host, image);
+        let path = std::ffi::CString::new("/proc/cgroups").unwrap();
+        let at = crate::vfs::LINUX_AT_FDCWD as u64;
+        assert_eq!(
+            super::super::fs::faccessat(at, path.as_ptr() as u64, 0, 0),
+            0
+        );
+        let fd = super::super::fs::openat([at, path.as_ptr() as u64, 0, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        let mut buf = [0u8; 256];
+        let n = unsafe { libc::read(fd as i32, buf.as_mut_ptr().cast(), buf.len()) };
+        unsafe { libc::close(fd as i32) };
+        assert!(n > 0);
+        let text = std::str::from_utf8(&buf[..n as usize]).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("#subsys_name\thierarchy\tnum_cgroups\tenabled")
+        );
+        let body: Vec<_> = lines.map(|line| line.to_string()).collect();
+        assert_eq!(
+            body.iter()
+                .map(|line| line.split('\t').next().unwrap())
+                .collect::<Vec<_>>(),
+            ["blkio", "cpu", "cpuset"]
+        );
+        assert!(!text.contains("memory"));
+        assert!(!text.contains("cgroup2"));
+        for line in &body {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{line}");
+            assert_eq!(fields[1], "0", "{line}");
+            assert_eq!(fields[2], "1", "{line}");
+            assert_eq!(fields[3], "1", "{line}");
+        }
+        let missing = std::ffi::CString::new("/proc/not-a-cgroup-file").unwrap();
+        assert_eq!(
+            super::super::fs::faccessat(at, missing.as_ptr() as u64, 0, 0),
+            -(crate::errno::ENOENT as i64)
+        );
+        assert_eq!(
+            crate::vfs::lookup("/proc/not-a-cgroup-file").1,
+            crate::vfs::Area::Kernfs
+        );
+        assert!(!image.exists());
+        assert_eq!(crate::vfs::remove_mount("/proc"), Ok(true));
+    }
+
     /// /proc/sys/fs/inotify/max_queued_events is the limit the queue keeps.
     #[test]
     fn inotify_max_queued_events_is_the_queue_limit() {
