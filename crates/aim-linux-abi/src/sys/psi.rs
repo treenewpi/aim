@@ -152,7 +152,7 @@ fn inode() -> Inode {
 pub(super) fn stat_buf() -> libc::stat {
     let inode = inode();
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    st.st_mode = libc::S_IFREG | inode.mode;
+    st.st_mode = libc::S_IFREG | (inode.mode as libc::mode_t);
     st.st_nlink = 1;
     st.st_uid = inode.uid;
     st.st_gid = inode.gid;
