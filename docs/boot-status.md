@@ -1102,6 +1102,17 @@ been remeasured. Broken pipe, the fd cap, ECHILD, the pid map, and
 getpid 1 are not a fix from this run. `+memory` `ENOENT` is not a
 mounted memory controller. `/` lookup is not completed. keystore2 is
 not fixed. This is not a boot.
+`793d9cd03ad1e9f88327e1b558b8d312cb9a11e9` was remeasured on Mac. It is
+not a boot. Parent `9fc50c8f59ee5bb754e7942438454a5dc94b8c68`. After
+`BPF_PROG_ATTACH` leave=0 at L885746 and `BPF_PROG_QUERY` leave=0 at
+L885760, the process self-SIGABRTs at L885770 with no intervening
+failed syscall. The attribute out-parameters are not in the log. That
+pair of leaves is not a confirmed cause, and `/proc/net/psched` is not
+either. The counts in the `9fc50c8` paragraph are unchanged. Attach of
+a cgroup type other than socket-create and bind4/bind6 returned success
+without recording a program, so a query of that type was an empty list.
+Those attaches now record the program, and an unimplemented attach type
+returns an error. That has not been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

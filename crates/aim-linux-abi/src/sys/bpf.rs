@@ -1033,13 +1033,14 @@ pub fn bpf(a: [u64; 6]) -> i64 {
         // pathname, bpf_fd, file_flags, path_fd
         OBJ_PIN => obj_pin(u64_at(0), object_fd.unwrap(), u32s[3], u32s[4]),
         OBJ_GET => obj_get(u64_at(0), u32s[3], u32s[4]),
-        PROG_ATTACH | PROG_DETACH if matches!(u32s[2], sock_create::ATTACH | 8 | 9) => {
+        PROG_ATTACH | PROG_DETACH if sock_create::cgroup_query_type(u32s[2]) => {
             sock_create::attach(&u32s, cmd == PROG_DETACH)
                 .map_or_else(|error| -(error as i64), |()| 0)
         }
-        // Other hook families remain #2268. A success here records nothing,
-        // so a later query of that type stays an empty cgroup list.
-        PROG_ATTACH | PROG_DETACH => 0,
+        // A type this layer does not attach. Linux rejects an unknown
+        // attach type with EINVAL and has no success that leaves the
+        // query empty.
+        PROG_ATTACH | PROG_DETACH => sock_create::unimplemented_attach(u32s[2]),
         PROG_QUERY => sock_create::query(attr, size, &u32s),
         LINK_CREATE => -(EINVAL as i64),
         OBJ_GET_INFO_BY_FD => {

@@ -333,17 +333,21 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     let fd = program.descriptor().as_raw_fd();
     let (header, _) = read_header(fd).ok_or(EINVAL)?;
     let expected = u32::from_ne_bytes(header._pad[..4].try_into().unwrap());
-    let ty = if hook == ATTACH { SOCK } else { 18 };
-    if header.kind != KIND_PROG
-        || header.ty != ty
-        || (expected != hook && (ty != SOCK || expected != 0))
-    {
+    let Some(ty) = prog_type(hook) else {
+        return Err(EINVAL);
+    };
+    if header.kind != KIND_PROG || header.ty != ty || !expected_ok(ty, expected, hook) {
         return Err(EINVAL);
     }
-    let file = open(Path::new(std::ffi::OsStr::from_bytes(
-        object_path(fd).ok_or(EBADF)?.as_bytes(),
-    )))?;
-    Program::read(&file)?;
+    // Create and bind are executed. Every other cgroup hook is recorded
+    // the same way so a later query sees this program; those hooks are
+    // not run (#2268).
+    if matches!(ty, SOCK | 18) {
+        let file = open(Path::new(std::ffi::OsStr::from_bytes(
+            object_path(fd).ok_or(EBADF)?.as_bytes(),
+        )))?;
+        Program::read(&file)?;
+    }
     for ancestor in group
         .ancestors()
         .skip(1)
@@ -387,8 +391,43 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     std::fs::rename(temporary, path).map_err(io)
 }
 
+/// Program type `attach_type_to_prog_type` requires for a cgroup hook.
+fn prog_type(hook: u32) -> Option<u32> {
+    Some(match hook {
+        0 | 1 => 8,                               // CGROUP_SKB
+        2 | 12 | 13 | 34 => SOCK,                 // CGROUP_SOCK
+        3 => 13,                                  // SOCK_OPS
+        6 => 15,                                  // CGROUP_DEVICE
+        8 | 9 | 10 | 11 | 14 | 15 | 19 | 20 | 29 | 30 | 31 | 32 | 49 | 50 | 51 | 52 | 53 => 18, // CGROUP_SOCK_ADDR
+        18 => 23,                                 // CGROUP_SYSCTL
+        21 | 22 => 25,                            // CGROUP_SOCKOPT
+        43 => 29,                                 // LSM
+        _ => return None,
+    })
+}
+
+/// `bpf_prog_attach_check_attach_type`. Socket-create still accepts the
+/// loader's unset expected type.
+fn expected_ok(ty: u32, expected: u32, hook: u32) -> bool {
+    match ty {
+        SOCK => (hook == ATTACH && expected == 0) || expected == hook,
+        18 | 25 => expected == hook,
+        _ => expected == 0 || expected == hook,
+    }
+}
+
+/// `__MAX_BPF_ATTACH_TYPE` in Linux 6.12. A known type this layer does not
+/// attach is `EOPNOTSUPP`. An unknown type is `EINVAL`.
+pub(super) fn unimplemented_attach(hook: u32) -> i64 {
+    if hook < 57 {
+        -(EOPNOTSUPP as i64)
+    } else {
+        -(EINVAL as i64)
+    }
+}
+
 /// Attach types `bpf_prog_query` hands to `cgroup_bpf_prog_query`.
-fn cgroup_query_type(hook: u32) -> bool {
+pub(super) fn cgroup_query_type(hook: u32) -> bool {
     matches!(
         hook,
         0 | 1 | 2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 18 | 19 | 20 | 21 | 22 | 29
@@ -514,7 +553,7 @@ pub(super) fn query(attr: u64, size: usize, u32s: &[u32]) -> i64 {
         return -(EINVAL as i64);
     }
     // A non-effective LSM query that asks for ids must also ask for the
-    // per-program flags. Nothing here records an LSM program.
+    // per-program flags (`__cgroup_bpf_query`).
     if hook == LSM_CGROUP
         && !effective
         && user_cnt != 0
@@ -1608,17 +1647,25 @@ mod tests {
         assert_eq!(cnt, 0);
         assert_eq!(ids, [0; 4]);
 
-        // An attach that returns success without recording a program does
-        // not become a query result.
-        assert_eq!(call(PROG_ATTACH, &[target as u32, 0, 0, 0]), 0);
+        // An unimplemented attach type is an error, so a later query is
+        // empty because nothing was attached.
+        assert_eq!(call(PROG_ATTACH, &[target as u32, 0, 99, 0]), -(EINVAL as i64));
+        assert_eq!(call(PROG_ATTACH, &[target as u32, 0, 16, 0]), -(EOPNOTSUPP as i64));
         ids = [9; 4];
         let (unrecorded, cnt, _) = query_at(target, 0, 4, 0, ids.as_mut_ptr());
         assert_eq!(unrecorded, 0);
         assert_eq!(cnt, 0);
         assert_eq!(ids, [9; 4]);
+        let wrong = load_hook(&constant(1), SOCK, 0);
+        assert!(wrong >= 0);
+        assert_eq!(call(PROG_ATTACH, &[target as u32, wrong as u32, 0, 0]), -(EINVAL as i64));
+        let (rejected, cnt, _) = query_at(target, 0, 4, 0, ids.as_mut_ptr());
+        assert_eq!(rejected, 0);
+        assert_eq!(cnt, 0);
+        close(wrong);
 
-        for hook in [ATTACH, 8, 9] {
-            let ty = if hook == ATTACH { SOCK } else { 18 };
+        for (hook, ty) in [(0u32, 8u32), (1, 8), (ATTACH, SOCK), (8, 18), (9, 18), (3, 13), (10, 18)]
+        {
             let program = load_hook(&constant(1), ty, hook);
             assert!(program >= 0, "load {hook}: {program}");
             let id = read_header(fdtab::pin_guest(program as i32).unwrap().descriptor().as_raw_fd())
