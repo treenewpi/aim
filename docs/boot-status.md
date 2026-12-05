@@ -829,10 +829,52 @@ the line prints `E?`), and 5 is the authentication deadline reported as
 ready, and the parent's clone returns `-10`. netd pid 15896 took signal
 6 at L882927, the first of the remaining aborts; pids 15944 and 15969
 later exited status 1. The first zygote signal 9 follows that netd abort.
-No tombstone text for it is in these lines. The accept path no longer
-starts the worker, a spawn that fails does not close the accepted socket,
-and a deadline is `ETIMEDOUT` rather than `EIO`. That has not been
-remeasured. `/` lookup is not completed. This is not a boot.
+No tombstone text for it is in these lines. `/` lookup is not completed.
+This is not a boot.
+`9ae180439553c210f932aa7c6c6f1bca0735da75` was remeasured on Mac. It is
+not a boot. It is a regression versus `b9d17b1` on the fork/carrier
+contract. The archive is `/workspace/logs-boot-9ae1804.tar.gz` SHA256
+`3b2a6e075c6fdeb880046e41261fa803e8f51c2202fbdd01e9d29a45c6d31a33`. The
+sidecar is SHA256
+`bd24f1ce916a7da9ce36b5f78758d1060c436bc1140dc171eaf8ed2efc1f7089`
+(byte-identical to the inner archive, 91 lines). The guest stderr extract
+is SHA256
+`f6084129add35f79e765efd7de9706bdd320428af7588b59d23b325abbecb495`
+(1,491,659 lines). Init clone ok=99, fail=587, every failure printed
+`= -10 (ECHILD)`. The 99 successes are 97 decimal leaves plus 2 printed
+as hex, `= 0x186a0` at L14985 and `= 0x186a1` at L15115. All-process
+clone leave `-10`=595, of which 8 are not init. Failed to fork=587, first
+L1101945 `media.swcodec`. Socket carrier initialization=594, as printed:
+errno 104 (`ECONNRESET`)=593, first L1101912, immediately before the
+first init `ECHILD` at L1101933; errno 107 (`ENOTCONN`)=1 at L1155222.
+errno 32, 5, and 110 are 0. The harness meta has 4696 lines of
+`socket carrier queue root: Too many open files (os error 24)` (Darwin
+`EMFILE`), from `carrier_queue_root`. 587 failures times the client's 8
+retries is 4696. The accept path held accepted sockets without a bound
+(`listen(1024)`, the channel, the spawn-fail retry, and the queue-root
+retry), the process fd table filled, and the child's connect came back
+104. Broken pipe lines: 0. Status 127 lines: 0. Neither count is a fix
+of the broken-pipe failure. `vendor.ril-daemon` started pid 17226 at
+L1100696 and has no later Service exit or fail line in this log.
+`app_process64` `execve`=2 (pids 17178 at L849940, 17217 at L1086798).
+Both zygote pids received signal 9 (L882215, L1164421). A third zygote
+start at L1292734 then Failed to fork at L1292808. The first init
+failure is L1101933; the first success after it is L1146659 pid 17231;
+the last successful init clone is L1364183 pid 17405. The listener was
+not permanently dead. Lookup held. Journal `unlinkat`=0 at L215117, then
+`newfstatat` is `ENOENT` (post-unlink journal 14, wal 14). `EACCES`
+lines: 0. keystore2 pid 17148 has no Service signal or exit line and did
+not abort. That absence is not a fix of keystore2. The first
+`persistent.sqlite` linux-trace is still `area=image` at L127080. netd
+pid 17176 took signal 6 at L882078; the first zygote signal 9 follows
+it. Later netd pid 17224 took signal 6 at L1164263. lmkd stayed up.
+Unexpected=0. apexd-bootstrap Activated 4, formal 35. `reboot,*`=0. Init
+start 19:51:16.668 Asia/Kuala_Lumpur / 20:51:16.668 JST (the meta
+21:01:18 JST is the end), elapsed 601.332s, init pid 17126 exit=None.
+Accepted fds are now capped at the handshake slots, a queue-root failure
+including `EMFILE` closes the socket after one attempt and is not a
+ready child, and the retained fd ends when the worker ends. That has
+not been remeasured. `/` lookup is not completed. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and
