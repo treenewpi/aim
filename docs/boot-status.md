@@ -1074,6 +1074,34 @@ The `edee7fd`, `222e96c`, `525d4cc` and `7f1196c` counts above are
 unchanged. A pid written as file contents or named as a path component
 is a guest pid, translated as `getpid`, `kill` and `wait` translate it.
 That translation has not been remeasured. This is not a boot.
+`9fc50c8f59ee5bb754e7942438454a5dc94b8c68` was remeasured on Mac. It is
+not a boot. The archive is `/workspace/logs-boot-9fc50c8.tar.gz` SHA256
+`8c4a543795d11f089df3a44255f82f3ee4df33fa6b88f9e0d31ff3079b527872`.
+Parent `edee7fd0fc574a14e9756af8ea03141be71a2226`. The assigned
+`cgroup.procs` `ESRCH` stop did not recur. ueventd and apexd-bootstrap
+started. Formal apexd Activated 35. Init ran 606.696s until the 600s
+bound. `boot_completed=0`. `system_server` execve=0. The measured stop
+is netd signal 6 then zygote signal 9, 116 unique pids each. The
+`7f1196c` count of 117 is unchanged. First netd is guest 46 / host
+24599, started L853888. After `BPF_OBJ_GET` = 5 at L881251,
+`BPF_PROG_ATTACH` = 0 at L881252–L881386, and `close(5)` = 0 at L881387,
+`bpf(cmd=0x10, attr=0x8004a66530, size=0x98)` returns -22 (`EINVAL`) at
+L881393. `rt_tgsigqueueinfo(0x2e, 0x2e, 0x6)` = 0 at L881403 and again
+L884736. kmsg `Service 'netd' (pid 46) received signal 6` at L884762.
+The second netd, guest 59 / host 24612, repeats `BPF_PROG_QUERY`
+`EINVAL` at L991994 and then signal 6. Every later netd restart in that
+log repeats this edge. No netd FATAL kmsg and no stdio from 24599 in
+the abort window. `libnetd_updatable.so` was found at
+`/apex/com.android.tethering/lib64` (L856324) and `libnetd_resolv.so`
+at `/apex/com.android.resolv/lib64` (L856380). `/proc/net/psched`
+`ENOENT` at L878847 and `/dev/pmsg0` `ENOENT` at L878977 both continue
+long before the query. `BPF_PROG_QUERY` was the missing command: the
+match returned `EINVAL`. A query now returns a program a completed
+attach recorded for that cgroup and attach type. That query has not
+been remeasured. Broken pipe, the fd cap, ECHILD, the pid map, and
+getpid 1 are not a fix from this run. `+memory` `ENOENT` is not a
+mounted memory controller. `/` lookup is not completed. keystore2 is
+not fixed. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

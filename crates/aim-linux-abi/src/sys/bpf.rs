@@ -52,6 +52,7 @@ const OBJ_GET: u64 = 7;
 const PROG_ATTACH: u64 = 8;
 const PROG_DETACH: u64 = 9;
 const OBJ_GET_INFO_BY_FD: u64 = 15;
+const PROG_QUERY: u64 = 16;
 const BTF_LOAD: u64 = 18;
 const MAP_FREEZE: u64 = 22;
 const LINK_CREATE: u64 = 28;
@@ -1036,8 +1037,10 @@ pub fn bpf(a: [u64; 6]) -> i64 {
             sock_create::attach(&u32s, cmd == PROG_DETACH)
                 .map_or_else(|error| -(error as i64), |()| 0)
         }
-        // Other hook families remain #2268.
+        // Other hook families remain #2268. A success here records nothing,
+        // so a later query of that type stays an empty cgroup list.
         PROG_ATTACH | PROG_DETACH => 0,
+        PROG_QUERY => sock_create::query(attr, size, &u32s),
         LINK_CREATE => -(EINVAL as i64),
         OBJ_GET_INFO_BY_FD => {
             // bpf_fd, info_len, info
