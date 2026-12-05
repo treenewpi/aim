@@ -1037,9 +1037,8 @@ pub fn bpf(a: [u64; 6]) -> i64 {
             sock_create::attach(&u32s, cmd == PROG_DETACH)
                 .map_or_else(|error| -(error as i64), |()| 0)
         }
-        // A type this layer does not attach. Linux rejects an unknown
-        // attach type with EINVAL and has no success that leaves the
-        // query empty.
+        // A type `prog_type` does not know. An unknown type is EINVAL.
+        // A known non-cgroup type is EOPNOTSUPP. Neither records a program.
         PROG_ATTACH | PROG_DETACH => sock_create::unimplemented_attach(u32s[2]),
         PROG_QUERY => sock_create::query(attr, size, &u32s),
         LINK_CREATE => -(EINVAL as i64),

@@ -339,10 +339,11 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     if header.kind != KIND_PROG || header.ty != ty || !expected_ok(ty, expected, hook) {
         return Err(EINVAL);
     }
-    // Create and bind are executed. Every other cgroup hook is recorded
-    // the same way so a later query sees this program; those hooks are
-    // not run (#2268).
-    if matches!(ty, SOCK | 18) {
+    // Socket-create and bind are the hooks this layer runs. A hook that
+    // only shares their program type, including socket-release, is
+    // recorded so a later query sees this program. It is not interpreted
+    // (#2268).
+    if matches!(hook, ATTACH | 8 | 9) {
         let file = open(Path::new(std::ffi::OsStr::from_bytes(
             object_path(fd).ok_or(EBADF)?.as_bytes(),
         )))?;
@@ -426,13 +427,11 @@ pub(super) fn unimplemented_attach(hook: u32) -> i64 {
     }
 }
 
-/// Attach types `bpf_prog_query` hands to `cgroup_bpf_prog_query`.
+/// Every cgroup attach type `prog_type` knows, including socket-release
+/// (34) and the getpeername, getsockname, LSM and UNIX hooks. Query and
+/// attach use this one set, so a type that can be recorded can be queried.
 pub(super) fn cgroup_query_type(hook: u32) -> bool {
-    matches!(
-        hook,
-        0 | 1 | 2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 18 | 19 | 20 | 21 | 22 | 29
-            | 30 | 31 | 32 | 34 | 43 | 49 | 50 | 51 | 52 | 53
-    )
+    prog_type(hook).is_some()
 }
 
 /// The program a completed attach stored for this cgroup and hook, if any.
@@ -1664,8 +1663,18 @@ mod tests {
         assert_eq!(cnt, 0);
         close(wrong);
 
-        for (hook, ty) in [(0u32, 8u32), (1, 8), (ATTACH, SOCK), (8, 18), (9, 18), (3, 13), (10, 18)]
-        {
+        for (hook, ty) in [
+            (0u32, 8u32),
+            (1, 8),
+            (ATTACH, SOCK),
+            (8, 18),
+            (9, 18),
+            (3, 13),
+            (10, 18),
+            (34, SOCK),
+            (30, 18),
+            (49, 18),
+        ] {
             let program = load_hook(&constant(1), ty, hook);
             assert!(program >= 0, "load {hook}: {program}");
             let id = read_header(fdtab::pin_guest(program as i32).unwrap().descriptor().as_raw_fd())
@@ -1695,6 +1704,35 @@ mod tests {
             assert_eq!(cnt, 0);
             close(program);
         }
+
+        // An instruction the interpreter rejects still records on a hook
+        // that is not executed. Socket-create keeps rejecting it.
+        let unsupported = [0x04u8, 0, 0, 0, 0, 0, 0, 0];
+        let blocked = load_hook(&unsupported, SOCK, ATTACH);
+        assert!(blocked >= 0, "load unsupported create: {blocked}");
+        assert_eq!(
+            call(PROG_ATTACH, &[target as u32, blocked as u32, ATTACH, 0]),
+            -(EOPNOTSUPP as i64)
+        );
+        let (blocked_query, cnt, _) = query_at(target, ATTACH, 4, 0, ids.as_mut_ptr());
+        assert_eq!(blocked_query, 0);
+        assert_eq!(cnt, 0);
+        close(blocked);
+        let release = load_hook(&unsupported, SOCK, 34);
+        assert!(release >= 0, "load unsupported release: {release}");
+        let release_id =
+            read_header(fdtab::pin_guest(release as i32).unwrap().descriptor().as_raw_fd())
+                .unwrap()
+                .0
+                .id;
+        assert_eq!(call(PROG_ATTACH, &[target as u32, release as u32, 34, 0]), 0);
+        ids = [0; 4];
+        let (recorded, cnt, _) = query_at(target, 34, 4, 0, ids.as_mut_ptr());
+        assert_eq!(recorded, 0);
+        assert_eq!(cnt, 1);
+        assert_eq!(ids[0], release_id);
+        assert_eq!(call(PROG_DETACH, &[target as u32, release as u32, 34, 0]), 0);
+        close(release);
 
         let program = load(&constant(1));
         assert!(program >= 0);

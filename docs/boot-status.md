@@ -1113,6 +1113,25 @@ a cgroup type other than socket-create and bind4/bind6 returned success
 without recording a program, so a query of that type was an empty list.
 Those attaches now record the program, and an unimplemented attach type
 returns an error. That has not been remeasured. This is not a boot.
+`d0256e49cec8deb8a2c8379e83675f3317f6c2ac` was remeasured on Mac. It is
+not a boot. Parent `793d9cd03ad1e9f88327e1b558b8d312cb9a11e9`. The probe
+`08-init-probe.txt` SHA256 is
+`98c58c4f9cdc11848b9bde31b7e062764fc3e4c85aa1dd557fe9d3bb2ec09663`.
+First netd is guest 46 / host 29122. `bpf(0x10)` query count is 0.
+`BPF_PROG_ATTACH` leave=0 at L879608 (call 2447), L879745 (call 2450)
+and L879885 (call 2453), then leave=-95 (`EOPNOTSUPP`) at L879915 (call
+2456). `rt_tgsigqueueinfo` signal 6 is at L879955. kmsg is at L883708.
+All four attach tracer lines are `bpf(0x8, 0x8004a66510, 0x98, …)` and
+differ only in the return. The tracer does not print `bpf_attr`, a
+pathname, or the attach type, so the failing hook is not in the log.
+The `d0256e4` recording is not a fix for this stop, and a query success
+on `793d9cd` is not either. Hypothesis, not log-proven: the failing
+attach is `BPF_CGROUP_INET_SOCK_RELEASE` (34). On `d0256e4` a hook of
+that type shared the socket-create program type, so attach ran the
+interpreter and could return `EOPNOTSUPP` with nothing recorded. Hooks
+that are only recorded no longer take that path. This has not been remeasured. The
+pid map, getpid 1, and `cgroup/+memory` are not fully fixed. This is
+not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

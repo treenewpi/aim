@@ -700,9 +700,12 @@ is `EIO`. Preinstalled bootstrap apexes do not load that table.
   socket-create/bind bytecode and referenced map identities survive the loader's
   descriptors; single non-overridable attachments execute at INET/INET6
   creation, using the current real UID/GID. The bounded interpreter supports
-  the image programs' instructions and read-only helpers, rejecting other
-  instructions at attachment; it is not a full BPF verifier or interpreter.
-  Other attachment modes remain unsupported. A cgroup attach records the
+  the image programs' instructions and read-only helpers. It runs for
+  socket-create and bind, and rejects other instructions on those hooks.
+  It is not a full BPF verifier or interpreter. A cgroup hook that is only
+  recorded, including ingress, egress and socket-release, keeps the same
+  header checks and does not run that interpreter. Other attachment modes
+  remain unsupported. A cgroup attach records the
   program under that cgroup and hook. `BPF_PROG_QUERY` returns that
   program's id and count, or a count of zero when none is recorded. The
   id is the loaded object's id. An attach type this layer does not
