@@ -528,6 +528,7 @@ impl Client {
         cloexec: bool,
         euid: u32,
         security_context: &str,
+        pid: i32,
     ) -> Result<BinderFile, Errno> {
         let mut sv = [0i32; 2];
         // SAFETY: socketpair into a local array.
@@ -552,7 +553,8 @@ impl Client {
         })
         .u32(nonblocking as u32)
         .u32(euid)
-        .bytes(security_context.as_bytes());
+        .bytes(security_context.as_bytes())
+        .i32(pid);
         let msg = Msg {
             id: wire::OPEN,
             ports: vec![(port, mach::MOVE_SEND)],

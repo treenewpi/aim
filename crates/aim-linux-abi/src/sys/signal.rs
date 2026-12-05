@@ -631,13 +631,13 @@ fn record_external(sig: i32, si: &libc::siginfo_t) {
     EXTERNAL.fetch_or(bit(sig), SeqCst);
 }
 
-/// Whether this process, a private namespace's init, ignores signal `sig`
+/// Whether this process, the namespace init, ignores signal `sig`
 /// for thread `tid` (the leader for the process) from inside the
 /// namespace: `sig_task_ignored` with SIGNAL_UNKILLABLE, a signal it has no
 /// handler for, unless that thread blocks it or waits for it
 /// (`sig_ignored`: a blocked signal's handler may change).
 fn unkillable_ignores(tid: i32, sig: i32) -> bool {
-    super::pidns::is_private_init(libc_getpid())
+    super::pidns::is_namespace_init(libc_getpid()) == Ok(true)
         && action(sig).handler == SIG_DFL
         && !thread::find(tid).is_some_and(|th| {
             (th.sig.mask.load(SeqCst) | th.sig.waitset.load(SeqCst)) & bit(sig) != 0
@@ -1715,7 +1715,7 @@ pub(super) fn signal_process(p: i32, sig: i32, h: i32) -> i64 {
         Ok(false) => return 0,
         Err(error) => return error,
     }
-    if matches!(sig, SIGKILL | SIGSTOP) && super::pidns::is_private_init(p) {
+    if matches!(sig, SIGKILL | SIGSTOP) && super::pidns::is_namespace_init(p) == Ok(true) {
         return 0;
     }
     // A SIGIO too, where the agent runs, so that a host SIGIO is the

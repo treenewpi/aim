@@ -734,13 +734,18 @@ is `EIO`. Preinstalled bootstrap apexes do not load that table.
   `*priority`, `getpgid`/`setpgid`/`getsid`, `capget`, `process_vm_*`)
   see its processes only, and a Mac process is ESRCH (`sys/pidns.rs`);
   a parent outside (guest-init) is 0 for `getppid`. The process that
-  starts the namespace is guest pid 1. A forked child's guest pid is a
-  translation of its by-pid entry: `clone` returns it, and `getpid`,
+  starts a private namespace is guest pid 1. A forked child's guest pid is a
+  translation of that namespace's map: `clone` returns it, and `getpid`,
   `gettid`, `getppid`, and `/proc` report it. A process with no
-  translation keeps its host pid. A `linux-run` started without a table (tests,
-  a debugging shell) gets a private one: a namespace of itself and its
-  descendants, which die with it as with a namespace's init. A shell joins
-  a boot's namespace with `--by-pid <runtime>/identity/by-pid`. Between
+  translation keeps its host pid. Processes that share one binder share
+  that map. Only the first is guest pid 1. A later member, including a
+  `linux-run` that enters the map already created, receives the next guest
+  pid from it. `SO_PEERCRED`, `SCM_CREDENTIALS`, and the binder service
+  owner pid use the same translation. A `linux-run` started without a table
+  and without a binder (tests, a debugging shell) gets a private one and is
+  pid 1 there: a namespace of itself and its descendants, which die with it
+  as with a namespace's init. A shell joins a boot's namespace with
+  `--by-pid <runtime>/identity/by-pid`. Between
   guest processes the kernel's permission rules hold, on the credentials
   of the table: `kill` and pidfd signals need a matching real or saved
   uid or CAP_KILL (SIGCONT also within the session), renicing and

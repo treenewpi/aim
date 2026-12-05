@@ -53,6 +53,24 @@ pub fn absence_blocker(stdout: &str, stderr: &str, exited: bool) -> String {
         .into()
 }
 
+/// Guest pid from `[linux] getpid() = N` leaves. None when the trace has
+/// no such leave or the leaves disagree.
+pub fn traced_guest_pid(stderr: &str) -> Option<u32> {
+    let mut found = None;
+    for line in stderr.lines() {
+        let Some(rest) = line.split("[linux] getpid() = ").nth(1) else {
+            continue;
+        };
+        let token = rest.split_whitespace().next()?;
+        let pid = token.parse().ok()?;
+        if found.is_some_and(|prior| prior != pid) {
+            return None;
+        }
+        found = Some(pid);
+    }
+    found
+}
+
 /// `serving NAME pid=N` from the libbinder probe. The pid is the one
 /// the probe printed, not a pid the harness invented.
 pub fn serving_pid(stdout: &str, name: &str) -> Option<u32> {

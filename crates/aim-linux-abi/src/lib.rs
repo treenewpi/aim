@@ -248,6 +248,17 @@ pub fn run(mut opts: RunOptions) -> String {
         sys::enter_pid_namespace(&by_pid);
     }
     sys::cred::init(opts.identity, Some(by_pid));
+    // Join before the first guest pid is cached. A private table is still
+    // pid 1. Processes that name the same binder share one map: only the
+    // first is pid 1, and a later member takes the next guest pid.
+    let joined = if let Some(name) = &opts.binder {
+        sys::join_binder_namespace(name)
+    } else {
+        sys::adopt_shared_namespace()
+    };
+    if let Err(error) = joined {
+        return error;
+    }
     if let Err(error) = sys::initialize_task_ids() {
         return format!("task namespace: {error}");
     }

@@ -153,7 +153,7 @@ fn open_file(name: &str, euid: u32, context: &str) -> BinderFile {
         std::process::exit(2);
     });
     let file = client
-        .open(Device::Binder, false, true, euid, context)
+        .open(Device::Binder, false, true, euid, context, 0)
         .unwrap_or_else(|error| {
             eprintln!("aim-binder-proc: open failed: {error}");
             std::process::exit(1);
@@ -1363,9 +1363,10 @@ fn libbinder_orchestrate(linux_run: Option<String>, root: Option<String>) -> Exi
         server.stdout(),
         server.stderr()
     );
-    if printed != server_pid || !binder_device_opened(&server.stderr()) {
+    let traced = aim_binder_driver::absence::traced_guest_pid(&server.stderr());
+    if traced != Some(printed) || !binder_device_opened(&server.stderr()) {
         eprintln!(
-            "libbinder-ping: first blocker: serve pid printed {printed}, linux-run pid {server_pid}, binder open {}",
+            "libbinder-ping: first blocker: serve pid printed {printed}, getpid {traced:?}, linux-run pid {server_pid}, binder open {}",
             binder_device_opened(&server.stderr())
         );
         return ExitCode::from(1);
@@ -1412,15 +1413,20 @@ fn libbinder_orchestrate(linux_run: Option<String>, root: Option<String>) -> Exi
         eprintln!("libbinder-ping: first blocker: call did not print a parcel reply");
         return ExitCode::from(1);
     };
+    let call_guest = aim_binder_driver::absence::traced_guest_pid(&call_err);
     if call_code != Some(0)
         || value != 2
-        || reply_server != server_pid
-        || reply_caller != caller_pid
+        || reply_server != printed
+        || call_guest != Some(reply_caller)
+        || reply_caller == printed
+        || reply_caller == server_pid
+        || reply_caller == sm_pid
+        || reply_caller == daemon_pid
         || !binder_device_opened(&call_err)
         || !aim_binder_driver::absence::saw_return(&call_err, "BR_REPLY")
     {
         eprintln!(
-            "libbinder-ping: first blocker: parcel value={value} server_pid={reply_server} caller_pid={reply_caller} exit={call_code:?}; linux-run serve={server_pid} call={caller_pid}"
+            "libbinder-ping: first blocker: parcel value={value} server_pid={reply_server} caller_pid={reply_caller} exit={call_code:?}; printed={printed} call_guest={call_guest:?} linux-run serve={server_pid} call={caller_pid}"
         );
         return ExitCode::from(1);
     }
@@ -1470,7 +1476,13 @@ fn libbinder_orchestrate(linux_run: Option<String>, root: Option<String>) -> Exi
         eprintln!("libbinder-ping: first blocker: {name} still registered");
         return ExitCode::from(1);
     }
-    if reply_caller == server_pid || reply_caller == sm_pid || reply_caller == daemon_pid {
+    let sm_guest = aim_binder_driver::absence::traced_guest_pid(&sm.stderr());
+    if reply_caller == server_pid
+        || reply_caller == sm_pid
+        || reply_caller == daemon_pid
+        || reply_caller == printed
+        || sm_guest.is_some_and(|guest| reply_caller == guest)
+    {
         eprintln!(
             "libbinder-ping: first blocker: caller pid {reply_caller} is not a distinct guest"
         );

@@ -77,7 +77,7 @@ pub const MAP: usize = 1 << 20;
 pub fn open(client: &Client, euid: u32, context: &str) -> BinderFile {
     ensure_descriptor_limit();
     let file = client
-        .open(Device::Binder, false, true, euid, context)
+        .open(Device::Binder, false, true, euid, context, 0)
         .unwrap();
     // SAFETY: reserving the range the receive buffer replaces.
     let base = unsafe {

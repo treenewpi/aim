@@ -315,6 +315,7 @@ fn open_device(device: Device, flags: u64) -> i64 {
         flags & O_CLOEXEC != 0,
         euid,
         &super::cred::seclabel(),
+        super::process::guest_getpid() as i32,
     ) {
         Ok(f) => {
             super::fdtab::insert(f.fd, Kind::Binder(f));

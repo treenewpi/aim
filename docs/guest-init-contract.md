@@ -247,8 +247,15 @@ rlimit	13	40	40
     forking process writes its child's entry before the child takes its
     state, and the child keeps that file.
   - A `linux-run` started with neither `--identity` nor `--by-pid` makes a
-    private table and is the init of that namespace: its descendants die
-    with it and the table goes.
+    private table and is pid 1 of that namespace: its descendants die with
+    it and the table goes. The private table remains that process's
+    identity directory. Processes that share one binder also join one pid
+    map: the first process on that binder is guest pid 1, and a later
+    process, including one that execs into the table already created,
+    takes the next guest pid from the same map. `getpid`, `gettid`,
+    `getppid`, `/proc`, `SO_PEERCRED`, `SCM_CREDENTIALS`, and the binder
+    service owner pid use that translation. A process with no binder and
+    no shared map stays pid 1 of its private table.
 
 ## 5. Inherited descriptors
 

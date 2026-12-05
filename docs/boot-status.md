@@ -974,6 +974,45 @@ pipe and keystore2 did not start on this short run; neither is fixed.
 `/` lookup is not completed. The process that execs init is guest pid 1 in
 the namespace, and `clone` returns the child's guest pid. That translation
 has not been remeasured. This is not a boot.
+`222e96c4b805e5b31a3704fd51c924edd0b4991c` was remeasured on Mac. It is
+not a boot. Init never ran. The archive is
+`/workspace/logs-boot-222e96c.tar.gz` SHA256
+`06e887f42e803c63b27e721aec294d56e53d83d751e5996d61c670db284dc9a2`. The
+sidecar is SHA256
+`1d63efeb083bb5b69c597ece8ba0ad05916b584feeba951d7800c6b73438ca9f`
+(byte-identical to the inner archive, 67/67; later init stages are absent).
+Parent `525d4cc5d9dd895757ffcf5da35585c69b25eda0`, worktree clean.
+`Cargo.lock` SHA256
+`7c5398c25903c8b014fdb094b5113fc2b4195ccff481b01f48678bf12cde1ac5`.
+`linux-run` SHA256
+`3ab65476bdb875ecd6d405938801e5349372a5303c7517d466b4fa41c72f16fb`,
+size 7606480. `09-final.txt` stops at `integrated-r1` FAIL.
+`prepare-init` and init are `NOT_RUN`. There is no `08-init-guest.stderr`.
+`boot_completed` and `system_server` were not measured. property-r1 PASS.
+integrated-r1 exit=1, elapsed 22.540s. The meta start 22:38:38 JST is the
+end. `06-integrated-r1.verdict` is FAIL: the first blocker is present,
+the integrated ok line is missing, and the binder reply is missing
+(`value=2`, the call is missing `value=2`). The wrapper and
+`06-integrated-r1.txt.stderr` say `integrated: first blocker: libbinder-ping
+serve did not register on this servicemanager`. libbinder-ping-serve host
+pid 22817 printed `serving dev.aim.ping pid=1`. `binder_open=1`.
+property-trace `connect_ok=0` is not this failure: the passing `525d4cc`
+ping serve also had `connect_ok=0`. The two `connect()=ENOENT` and
+`writev()=ENOTCONN`, then `open /dev/pmsg0` `ENOENT`, are the logd path,
+also present on that passing package. Every `getpid()` leave in
+`05-property-r1` and `06-integrated-r1` is 1 (property hosts 22778, 22781,
+22784, 22787, 22790, 22793, 22796; integrated hosts 22802, 22805, 22808,
+22811, 22814, 22817). The trace field still shows the host pid. On the
+`525d4cc` package that reached init, the same integrated test passed
+(`serve_pid=21926`, `call_pid=21929`): ping printed
+`serving dev.aim.ping pid=21926`, and each `getpid()` leave equalled that
+process's host pid. The `525d4cc` and `7f1196c` counts above are unchanged.
+A private namespace's init stays guest pid 1. Processes that share one
+servicemanager/binder were each pid 1 of their own table. They now join
+one map: only the first is pid 1, and a later member receives a distinct
+guest pid from it. That has not been remeasured. Broken pipe and keystore2
+did not start on this short run; neither is fixed. `/` lookup is not
+completed. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

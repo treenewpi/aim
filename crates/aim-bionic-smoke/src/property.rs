@@ -943,7 +943,8 @@ fn blocker(why: &str, detail: &str) -> Result<(), String> {
 /// Build a `linux-run` command. No `--by-pid`: linux-run creates
 /// `aim-pidns-<pid>`, starts its watcher, and that watcher writes
 /// `posix-control-owner`. The identity text is published into that table
-/// by linux-run, not by this process.
+/// by linux-run, not by this process. A `--binder` joins the pid map of
+/// that name. The first process on it is guest pid 1; a later one is not.
 pub(crate) fn launch_command(
     linux_run: &Path,
     root: &Path,

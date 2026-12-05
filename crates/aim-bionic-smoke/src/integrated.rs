@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use aim_binder_driver::absence::{parcel_reply, saw_return};
+use aim_binder_driver::absence::{parcel_reply, saw_return, serving_pid, traced_guest_pid};
 
 use super::manager::{copy_tree, manager_root};
 use super::property::{
@@ -279,10 +279,12 @@ pub fn run_integrated(linux_run: &Path, binder_name: &str) -> Result<(), String>
         &["/system/bin/libbinder-ping", "serve", PING],
     )?;
     let serve_pid = serve.child.id();
-    let serving = format!("serving {PING} pid={serve_pid}");
     let registered = wait_until(Duration::from_secs(20), || {
-        stdout_of(&serve).contains(&serving) || serve.child.try_wait().ok().flatten().is_some()
+        serving_pid(&stdout_of(&serve), PING).is_some()
+            || serve.child.try_wait().ok().flatten().is_some()
     });
+    let printed = serving_pid(&stdout_of(&serve), PING);
+    let traced = traced_guest_pid(&stderr_of(&serve));
     emit_guest(
         "libbinder-ping-serve",
         serve_pid,
@@ -290,10 +292,20 @@ pub fn run_integrated(linux_run: &Path, binder_name: &str) -> Result<(), String>
         &stdout_of(&serve),
         &stderr_of(&serve),
     );
-    if !registered || !stdout_of(&serve).contains(&serving) || !binder_device_opened(&stderr_of(&serve))
+    // The printed pid is this process's getpid, which is its guest pid in
+    // the shared binder namespace. A line that is missing, or a getpid that
+    // disagrees with it, is not a registration.
+    if !registered
+        || printed.is_none()
+        || printed != traced
+        || !binder_device_opened(&stderr_of(&serve))
     {
-        return blocker("libbinder-ping serve did not register on this servicemanager", "");
+        return blocker(
+            "libbinder-ping serve did not register on this servicemanager",
+            &format!("printed={printed:?} traced={traced:?}"),
+        );
     }
+    let printed = printed.expect("checked");
 
     let mut call = launch(
         linux_run,
@@ -308,19 +320,26 @@ pub fn run_integrated(linux_run: &Path, binder_name: &str) -> Result<(), String>
     let Some((value, reply_server, reply_caller)) = parcel_reply(&call_out) else {
         return blocker("call did not print a parcel reply", &format!("stdout={call_out:?}"));
     };
+    let call_guest = traced_guest_pid(&call_err);
+    let sm_guest = traced_guest_pid(&stderr_of(&sm));
+    let client_guest = traced_guest_pid(&client_err);
     if call_code != Some(0)
         || value != 2
-        || reply_server != serve_pid
-        || reply_caller != call_pid
-        || !binder_device_opened(&call_err)
-        || !saw_return(&call_err, "BR_REPLY")
+        || reply_server != printed
+        || call_guest != Some(reply_caller)
+        || reply_caller == printed
+        || sm_guest.is_some_and(|guest| reply_caller == guest)
+        || client_guest.is_some_and(|guest| reply_caller == guest)
         || reply_caller == sm_pid
         || reply_caller == client_pid
+        || reply_caller == serve_pid
+        || !binder_device_opened(&call_err)
+        || !saw_return(&call_err, "BR_REPLY")
     {
         return blocker(
             "parcel was not value=2 between the two guests on this servicemanager",
             &format!(
-                "value={value} server_pid={reply_server} caller_pid={reply_caller} exit={call_code:?}"
+                "value={value} server_pid={reply_server} caller_pid={reply_caller} printed={printed} call_guest={call_guest:?} exit={call_code:?}"
             ),
         );
     }

@@ -677,7 +677,7 @@ impl Server {
     }
 
     fn open(&self, req: &Received) -> Result<ControlReply, Errno> {
-        let parse = || -> Result<(Device, bool, u32, Option<String>), Errno> {
+        let parse = || -> Result<(Device, bool, u32, Option<String>, i32), Errno> {
             let mut r = Reader::new(&req.data);
             let device = match r.u32()? {
                 0 => Device::Binder,
@@ -689,9 +689,17 @@ impl Server {
             let euid = r.u32()?;
             let ctx = r.bytes()?;
             let ctx = (!ctx.is_empty()).then(|| String::from_utf8_lossy(ctx).into_owned());
-            Ok((device, nonblocking, euid, ctx))
+            // The guest pid getpid reports. Absent on an older client, in
+            // which case the audit trailer's host pid remains.
+            let pid = if r.remaining() >= 4 {
+                let pid = r.i32()?;
+                if pid > 0 { pid } else { req.pid }
+            } else {
+                req.pid
+            };
+            Ok((device, nonblocking, euid, ctx, pid))
         };
-        let (device, nonblocking, euid, security_context) = parse()?;
+        let (device, nonblocking, euid, security_context, pid) = parse()?;
         let socket = req
             .ports
             .first()
@@ -703,7 +711,7 @@ impl Server {
             return Err(errno::ENOMEM);
         };
         let creds = Credentials {
-            pid: req.pid,
+            pid,
             euid,
             security_context,
         };
