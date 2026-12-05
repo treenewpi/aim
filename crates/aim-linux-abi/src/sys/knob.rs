@@ -66,6 +66,8 @@ pub enum Knob {
     Sysctl(&'static str),
     /// `/sys/block/<dev>/queue/{scheduler,nr_requests,read_ahead_kb}`.
     LoopQueue(String),
+    /// One `/proc/pressure/memory` open file.
+    Psi(super::psi::PsiId),
 }
 
 impl Knob {
@@ -83,6 +85,7 @@ impl Knob {
             Self::FuseAbort(key) => super::fuse::abort(key).map(|()| None),
             Self::Sysctl(path) => super::sysctl::write(path, bytes),
             Self::LoopQueue(path) => super::loopdev::write_queue(path, bytes).map(|()| None),
+            Self::Psi(id) => super::psi::write(id.0, bytes).map(|()| None),
         }
     }
 }
@@ -135,6 +138,10 @@ pub(super) fn save(k: &Knob, w: &mut super::fork_state::Writer) {
             w.u32(10);
             w.str(path);
         }
+        Knob::Psi(id) => {
+            w.u32(11);
+            super::psi::save(id.0, w);
+        }
     }
 }
 
@@ -172,6 +179,19 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
             Knob::Sysctl(path)
         }
         10 => Knob::LoopQueue(r.str()),
+        11 => {
+            let id = r.u64();
+            let privileged = r.u32();
+            let has = r.u32();
+            let kind = r.u32();
+            let threshold = r.u32();
+            let window = r.u32();
+            if !r.intact() {
+                return None;
+            }
+            super::psi::restore(id, privileged != 0, has != 0, kind, threshold, window);
+            Knob::Psi(super::psi::PsiId(id))
+        }
         _ => {
             r.invalidate();
             return None;
@@ -253,6 +273,7 @@ mod tests {
             )),
             Knob::Sysctl("/proc/sys/kernel/kptr_restrict"),
             Knob::LoopQueue("/sys/block/loop0/queue/read_ahead_kb".into()),
+            Knob::Psi(super::super::psi::sample_id()),
         ];
         for owner in owners {
             let mut w = Writer::default();

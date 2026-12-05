@@ -218,6 +218,9 @@ fn kept(pin: Option<&super::fdtab::Pinned>, fd: i32) -> Option<super::net::Kept>
 /// host descriptor's Darwin poll `h`: a socket's as `tcp_poll`,
 /// `unix_poll`, `datagram_poll` and `sock_poll` report it.
 fn guest_revents(fd: i32, pin: Option<&super::fdtab::Pinned>, h: &libc::pollfd, asked: i16) -> i16 {
+    if let Some(raw) = super::psi::poll_mask(fd) {
+        return from_host(raw, asked);
+    }
     if let Some(raw) = super::procfs::mount_poll_bits(fd) {
         let mut reported = from_host(raw, asked);
         // The observation that sees `ns->event` advances `p->event`.
@@ -584,6 +587,13 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
                 events: 0,
                 revents: 0,
             },
+            // The vnode is readable. Asking it `POLLIN` would return at
+            // once, and asking only `POLLPRI` must wait: no stall is set.
+            None if super::psi::is_monitor(entry.fd) => libc::pollfd {
+                fd,
+                events: 0,
+                revents: 0,
+            },
             None => libc::pollfd {
                 fd,
                 events: to_host(entry.events),
@@ -649,6 +659,10 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
                     bits & (entry.events | POLLERR | POLLHUP | POLLNVAL) != 0
                 })
             });
+        let psi_ready = guest.iter().any(|entry| {
+            super::psi::poll_mask(entry.fd)
+                .is_some_and(|bits| bits & (entry.events | POLLERR | POLLHUP | POLLNVAL) != 0)
+        });
         if let Some(error) = mount_wait_error(any_mount, mounts_ready, left) {
             return error;
         }
@@ -670,7 +684,11 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         });
         let n = host_poll(
             &mut host,
-            if invalid || errored || mounts_ready { 0 } else { left },
+            if invalid || errored || mounts_ready || psi_ready {
+                0
+            } else {
+                left
+            },
             mask,
         );
         if n < 0 {

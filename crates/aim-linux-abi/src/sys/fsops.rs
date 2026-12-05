@@ -697,6 +697,25 @@ fn resolve_metadata(
     check_writable(&resolved)?;
     Ok(resolved)
 }
+
+/// [`resolve_metadata`] for chmod and chown. `/proc/pressure/memory` is not
+/// an image file: its mode and owner are the PSI inode, and a mapped image
+/// must not turn that chmod into `EROFS`.
+fn resolve_attr(
+    dirfd: i32,
+    path: &[u8],
+    follow: bool,
+    id: &super::cred::Identity,
+) -> Result<Resolved, i64> {
+    let resolved = vfs::resolve_checked(dirfd, path, follow, |directory, known| {
+        attrs::search(directory, id, attrs::FS, known)
+    })
+    .map_err(|error| -(error as i64))?;
+    if !super::psi::is_memory(&resolved.guest) {
+        check_writable(&resolved)?;
+    }
+    Ok(resolved)
+}
 pub(super) struct MetadataFd(Option<OwnedFd>);
 impl AsRawFd for MetadataFd {
     fn as_raw_fd(&self) -> i32 {
@@ -1001,7 +1020,7 @@ fn fchmodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Err(error) => return -(error as i64),
     };
     let path = owned_path.as_slice();
-    let resolved = match resolve_metadata(a[0] as i32, path, true, id) {
+    let resolved = match resolve_attr(a[0] as i32, path, true, id) {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -1037,6 +1056,15 @@ fn chmod_socket_guest(guest: &str, mode: u32, id: &super::cred::Identity) -> i64
     chmod_resolved(&resolved, mode, id)
 }
 fn chmod_resolved(resolved: &Resolved, mode: u32, id: &super::cred::Identity) -> i64 {
+    if super::psi::is_memory(&resolved.guest) {
+        let stat = super::psi::stat_buf();
+        let mode = match chmod_mode(&stat, mode & 0o7777, id) {
+            Ok(mode) => mode,
+            Err(error) => return error,
+        };
+        super::psi::set_mode(mode);
+        return 0;
+    }
     let anchor = match metadata_anchor(resolved, true, false) {
         Ok(fd) => Some(fd),
         Err(error) if error == -EOPNOTSUPP && is_socket_file(resolved) => None,
@@ -1233,10 +1261,19 @@ fn fchownat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         return fchown_fd_as([a[0], uid, gid, 0, 0, 0], id, true);
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
-    let resolved = match resolve_metadata(a[0] as i32, path, follow, id) {
+    let resolved = match resolve_attr(a[0] as i32, path, follow, id) {
         Ok(value) => value,
         Err(error) => return error,
     };
+    if super::psi::is_memory(&resolved.guest) {
+        let stat = super::psi::stat_buf();
+        let change = match chown_change(&stat, uid, gid, id) {
+            Ok(change) => change,
+            Err(error) => return error,
+        };
+        super::psi::apply_owner(change.uid, change.gid, change.mode);
+        return 0;
+    }
     if let Some(route) = vfs::fuse_route(&resolved.guest) {
         let mut change = owner(uid, gid);
         if route.default_permissions {

@@ -102,6 +102,7 @@ mod private_offset;
 mod proc_mem;
 mod process;
 mod procfs;
+mod psi;
 mod procrec;
 mod proxy_file;
 mod pstate;

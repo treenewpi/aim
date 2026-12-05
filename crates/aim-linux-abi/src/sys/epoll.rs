@@ -399,7 +399,12 @@ fn changes(
     // its knotes stay disabled, dropping with the fd, and its readiness is
     // the map's poll, read each wait ([`polled_maps`]). A proc mount file
     // is the same kind of regular file: `mounts_poll` is not the vnode.
-    let map = matches!(fdtab::get(fd), Some(Kind::Bpf)) || super::procfs::is_mount_poll(fd);
+    // `/proc/pressure/memory` is too: a readable vnode would wake an
+    // `EPOLLPRI` interest with an empty mask and spin. Its readiness is
+    // [`polled_psi`], and a stall is not invented.
+    let map = matches!(fdtab::get(fd), Some(Kind::Bpf))
+        || super::procfs::is_mount_poll(fd)
+        || super::psi::is_monitor(fd);
     let mut v = Vec::new();
     for (filter, want) in [
         (
@@ -536,7 +541,9 @@ pub fn epoll_ctl(a: [u64; 6]) -> i64 {
     // `file_can_poll` accepts it. Another regular file stays EPERM.
     let map = matches!(kind, Some(Kind::Bpf)) && super::bpf::poll(fd).is_some();
     let mounts = super::procfs::is_mount_poll(fd);
-    if !map && !mounts && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
+    let psi = super::psi::is_monitor(fd);
+    if !map && !mounts && !psi && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
+    {
         return -(EPERM as i64);
     }
     let new = if op != EPOLL_CTL_DEL {
@@ -887,6 +894,32 @@ fn polled_mounts(ep: &Epoll, epfd: i32) -> Vec<(i32, u32)> {
         .collect()
 }
 
+/// `psi_trigger_poll` for an epoll interest. The stall bit is absent, so an
+/// `EPOLLPRI`-only interest is not ready. Edge-triggered interests are not
+/// handed the always-readable stats: that would spin, and no stall edge
+/// exists to deliver.
+fn polled_psi(ep: &Epoll, epfd: i32) -> Vec<(i32, u32)> {
+    let interests: Vec<(i32, Interest)> = ep
+        .interest
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, interest)| !interest.disabled)
+        .map(|(fd, interest)| (*fd, *interest))
+        .collect();
+    interests
+        .into_iter()
+        .filter_map(|(fd, interest)| {
+            let raw = super::psi::epoll_mask(fd)?;
+            let mut events = raw & (interest.events | EPOLLERR | EPOLLHUP);
+            if interest.events & EPOLLET != 0 {
+                events &= EPOLLPRI;
+            }
+            (events != 0 && registered(epfd, fd, &interest)).then_some((fd, events))
+        })
+        .collect()
+}
+
 fn watches_mounts(ep: &Epoll) -> bool {
     ep.interest.lock().unwrap().iter().any(|(fd, interest)| {
         !interest.disabled && super::procfs::is_mount_poll(*fd)
@@ -947,6 +980,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
             super::procfs::drain_mount_wake();
         }
         let mounts = polled_mounts(&ep, epfd);
+        let psi = polled_psi(&ep, epfd);
         let block = left.is_none_or(|t| t.tv_sec != 0 || t.tv_nsec != 0);
         if mount_wait && mounts.is_empty() && block && super::procfs::mount_wake_fd() < 0 {
             // A blocking wait with no wake pipe would sleep through a later
@@ -955,7 +989,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
             // `mounts_poll` says now.
             return -(super::procfs::mount_wake_errno() as i64);
         }
-        let wait = if kept.is_empty() && maps.is_empty() && mounts.is_empty() {
+        let wait = if kept.is_empty() && maps.is_empty() && mounts.is_empty() && psi.is_empty() {
             left
         } else {
             Some(zero)
@@ -1036,6 +1070,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
             &kept,
             &maps,
             &mounts,
+            &psi,
         );
         apply(epfd, &rearm);
         // An inotify fd that woke the wait with nothing to read, or an
@@ -1043,7 +1078,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         // since it was found: wait on. A mount wake with no new edge does
         // the same.
         if !found.is_empty()
-            || !woke && kept.is_empty() && maps.is_empty() && mounts.is_empty()
+            || !woke && kept.is_empty() && maps.is_empty() && mounts.is_empty() && psi.is_empty()
             || left.is_some_and(|t| t.tv_sec == 0 && t.tv_nsec == 0)
         {
             break found;
@@ -1079,6 +1114,7 @@ fn ready(
     kept: &[(i32, super::net::Kept)],
     maps: &[(i32, u32)],
     mounts: &[(i32, u32)],
+    psi: &[(i32, u32)],
 ) -> (Vec<(i32, u32, u64)>, Vec<crate::hostlibc::kevent>) {
     let mut out: Vec<(i32, u32, u64)> = Vec::with_capacity(kevs.len().min(limit));
     let mut rearm = Vec::new();
@@ -1263,6 +1299,22 @@ fn ready(
         }
         if i.events & EPOLLET != 0 {
             i.mount_fresh = false;
+        }
+        out.push((fd, b, i.data));
+    }
+    for &(fd, b) in psi {
+        let Some(i) = interest.get_mut(&fd) else {
+            continue;
+        };
+        if i.disabled || b == 0 || out.len() == limit || super::psi::epoll_mask(fd).is_none() {
+            continue;
+        }
+        if let Some(e) = out.iter_mut().find(|e| e.0 == fd) {
+            e.1 |= b;
+            continue;
+        }
+        if i.events & EPOLLONESHOT != 0 {
+            i.disabled = true;
         }
         out.push((fd, b, i.data));
     }

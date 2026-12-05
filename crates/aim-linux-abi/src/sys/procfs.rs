@@ -1417,6 +1417,15 @@ pub fn node(guest: &str) -> Option<Node> {
     node_listed(guest, true)
 }
 
+/// `/proc/pressure`: memory only. cpu and io are not published.
+fn pressure_node(tail: &str) -> Option<Node> {
+    match tail {
+        "" => Some(Node::Dir(entries(&[("memory", dir::DT_REG)]))),
+        "memory" => Some(Node::File(super::psi::TEXT.as_bytes().to_vec())),
+        _ => None,
+    }
+}
+
 /// [`node`], with the entries of `/proc` and `/proc/<pid>/fd` only when
 /// `listed`: `stat` needs a directory's kind, and every path walk through
 /// `/proc/self/fd/N` stats both, while listing them walks the pid
@@ -1441,6 +1450,7 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                     ("meminfo", dir::DT_REG),
                     ("mounts", dir::DT_LNK),
                     ("net", dir::DT_LNK),
+                    ("pressure", dir::DT_DIR),
                     ("stat", dir::DT_REG),
                     ("sys", dir::DT_DIR),
                     ("uptime", dir::DT_REG),
@@ -1484,6 +1494,7 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
             "filesystems" => {
                 Node::File(b"nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tbpf\n\text4\n".to_vec())
             }
+            "pressure" => return pressure_node(tail),
             "sys" => return sys_node(tail),
             n => {
                 // `/proc/<tid>` of a thread other than a main thread: the
@@ -2356,6 +2367,15 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     if !is_kernfs(guest) {
         return None;
     }
+    // The PSI file is the monitor, not a value recorded under kernfs.
+    // A host file at the same path must not be opened in its place.
+    let pressure = canonical(guest);
+    if super::psi::is_memory(&pressure) {
+        return Some(super::psi::open(flags));
+    }
+    if super::psi::missing(&pressure) {
+        return Some(-(ENOENT as i64));
+    }
     if let Some(node) = super::fuse_sysfs::node(guest) {
         return Some(match node {
             Ok(Node::Dir(entries)) => dir_fd(guest, entries, flags & O_CLOEXEC != 0),
@@ -2660,6 +2680,9 @@ pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
         return None;
     }
     let canon = canonical(guest);
+    if super::psi::is_memory(&canon) {
+        return Some(Ok(super::psi::stat_buf()));
+    }
     // A process's files belong to its effective ids, the rest to root.
     let owner = match proc_entry(&canon).map(super::thread::owner) {
         Some(p) if p == pid() => super::attrs::ids(super::attrs::EFFECTIVE),

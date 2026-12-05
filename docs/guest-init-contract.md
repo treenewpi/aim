@@ -380,6 +380,15 @@ does not exist, such as init.usb.rc's `/sys/class/android_usb` on a device
 without a USB gadget, whose presence would send UsbService down the gadget
 path.
 
+`/proc/pressure/memory` is not one of those recorded values. It is the
+Linux 6.12 PSI memory file: mode 0666 root:root until init's `chown
+system system` and `chmod 0664`, one trigger per open file, and
+`poll`/`epoll` `EPOLLPRI` only when a stall event was recorded. Reads
+are zero stall averages and totals. Nothing in this guest accounts a
+memory stall, so the event is not delivered. `/proc/pressure/cpu` and
+`/proc/pressure/io` are not published. A write under
+`<runtime>/kernfs/proc/pressure/memory` does not replace the monitor.
+
 A dry run of the pinned image records 43 values (dry run, 2026-09-27):
 `/proc/sys/kernel/*` (17, for example `panic_on_oops`, `kptr_restrict`,
 `perf_event_paranoid`, `hostname`), `/proc/sys/net/*` (11), `/proc/sys/vm/*`

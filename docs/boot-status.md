@@ -650,9 +650,33 @@ inside the shim apex, then failed to activate packages (1 APEX).
 OnStart still finished with `Activated 0 packages`. That file was the
 identity record written inside the mounted directory. The same bytes
 stay on the directory as a host attribute and in the sidecar beside
-it, so the payload directory has no such entry. This has not been
-remeasured on Mac, and it is not a boot.
-The later stop on that run is `reboot,apexd-failed`. Formal apexd
+it, so the payload directory has no such entry.
+`6265a144ee69a2647a3cb96b977094b689d9e073` was remeasured on Mac. It is
+not a boot. There is no `system_server`, and `boot_completed` stays 0.
+logd stays up. Formal apexd mounted `com.android.apex.cts.shim.apex`,
+then failed to verify because of an unexpected file entry at
+`/apex/com.android.apex.cts.shim@1/etc/permissions/signature-permission-allowlist.xml`,
+and activated 0 packages. `1c4fa98` activated 35 and its formal apexd
+kmsg does not contain that line. The string is the non-regular branch
+of `ValidateShimApex` in android-16.0.0_r1 `apexd/apex_shim.cpp`. A
+regular file of that relative path is in `kExpectedCtsShimFiles` and is
+removed from the expected set, so it does not fail verification. The
+regular-file failure uses a different sentence. The fs_config owner
+restore publishes uid and gid when android-inode is absent and leaves
+mode unset (`fs_config.rs` `published`; `attrs.rs` `apply` keeps
+`S_IFMT`). The ext4 installer writes android-inode on every extracted
+file and directory (`ext4ro.rs` `store_owner`, called from `write_reg`
+and `install_dir`). `getdents` copies the host `d_type` (`dir.rs`). A
+guest create on the mounted payload is `EROFS` (`Resolved::read_only`
+is an image area on a mapped root). The restore does not add the name
+and does not change the type of an inode that already has
+android-inode. The failure means the mounted entry was not seen as a
+regular file, directory, or symlink. That is still open: the next Mac
+remeasure needs the host `lstat` and `d_type` of that path, and whether
+`dev.aim.android-inode` is present on it and on its parents.
+Verification is not weakened, and the name is not added to an
+allowlist.
+The later stop on the `7400b9f` run is `reboot,apexd-failed`. Formal apexd
 (pid 71497) had started, mounted conscrypt and ART, and finished
 OnStart (duration 828). servicemanager (pid 71481) then
 aborted, signal 6: `Check failed: gSehandle != nullptr`. That is
@@ -692,12 +716,28 @@ change the host mode and does not write a guest-inode. A guest-inode
 already on that inode does not hide an android-inode. uid 9999 had
 searched `/` while the published mode still granted search. A denial
 logs the host path. `/system/bin/logd` is mode 0550, uid 1036, gid
-1036. The extract keeps that mode and drops the owner, and logd's
-caps are `SYSLOG|AUDIT_CONTROL`, so the guest stat (root, other with
-no execute) was `guest-exec=deny`. The image `fs_config` record is
-that owner when android-inode is absent; the host mode is not
-changed. The file is on the image directory, so the exec probe has
-no mount superblock. `crash_dump64` `ENOENT`, missing libraries,
+1036. On the `6265a14` remeasure logd stays up. The image `fs_config`
+record supplies that uid and gid when android-inode is absent, and the
+host mode is not changed. The file is on the image directory, so the
+exec probe has no mount superblock. The recorded stop is still kmsg
+`critical process lmkd exited 4 times before boot completed`, then init
+exit 6. Each early lmkd reaches `exit_group(0)`. `faccessat` of
+`/sys/module/lowmemorykiller/parameters/minfree` for `W_OK` is `ENOENT`,
+so the in-kernel interface is not used. `open` of
+`/proc/pressure/memory` with `O_WRONLY|O_CLOEXEC` was `ENOENT`.
+`init_monitors` then needs memcg v1, which is not mounted, and `main`
+returns 0. That exit 0 is what init counts. `/proc/pressure/memory` is
+now the Linux 6.12 PSI file: mode 0666 root:root until init's chown and
+chmod, one trigger per open file (`some` or `full`, threshold and
+window in microseconds, `EBUSY` on a second write, `EINVAL` for a
+window of 0 or above 10s, a zero threshold, or a threshold above the
+window; without `CAP_SYS_RESOURCE` the window must be a multiple of
+2s). A read is two lines of zero averages and zero stall totals.
+`poll` and `epoll` accept `EPOLLPRI` and do not deliver it while no
+stall is accounted. `/proc/pressure/cpu` and `/proc/pressure/io` are
+not published. The in-kernel LMK module is not created, and a cgroup
+v1 mount is not invented. This has not been remeasured on Mac, and it
+is not a boot. `crash_dump64` `ENOENT`, missing libraries,
 keystore2 and netd `SIGABRT`, and zygote `SIGKILL` stay as they were. This is not a boot. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and
 `com.android.hardware.cas.apex` alone under `vendor/apex`. No name is on
