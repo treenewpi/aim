@@ -172,6 +172,7 @@ pub struct Service {
     identity: (u64, u64),
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    spawner: Option<std::thread::JoinHandle<()>>,
     streams: std::sync::Arc<Mutex<Vec<UnixStream>>>,
     workers: std::sync::Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
@@ -194,6 +195,12 @@ impl Service {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
         let listener = std::os::unix::net::UnixListener::bind(directory.join("s"))?;
         listener.set_nonblocking(true)?;
+        // The bind backlog is 128. A fork storm that arrives while a worker
+        // is being created overflows it, and Darwin's connect then fails
+        // with ECONNRESET. Accepting is the only work on this socket.
+        unsafe {
+            libc::listen(listener.as_raw_fd(), 1024);
+        }
         use std::os::unix::ffi::OsStrExt;
         let endpoint = Endpoint {
             path: directory.join("s").as_os_str().as_bytes().to_vec(),
@@ -212,10 +219,45 @@ impl Service {
         let worker_streams = streams.clone();
         let worker_handles = workers.clone();
         let uid = endpoint.uid;
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let spawner_stop = stop.clone();
+        let spawner = std::thread::Builder::new()
+            .name("socket-scm-spawner".into())
+            .spawn(move || {
+                while let Ok(server) = accepted_rx.recv() {
+                    if spawner_stop.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    // `thread::spawn` drops its closure on failure, which
+                    // would close this socket. The socket stays here until
+                    // a thread has actually started, then is handed over.
+                    let mut server = Some(server);
+                    while let Some(stream) = server.take() {
+                        match spawn_control(
+                            stream,
+                            nonce,
+                            uid,
+                            worker_streams.clone(),
+                        ) {
+                            Ok(handle) => {
+                                worker_handles.lock().unwrap().push(handle);
+                                break;
+                            }
+                            Err(stream) => {
+                                if spawner_stop.load(std::sync::atomic::Ordering::Acquire) {
+                                    return;
+                                }
+                                server = Some(stream);
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
+                    }
+                }
+            })?;
         let thread = std::thread::Builder::new()
             .name("socket-scm-listener".into())
             .spawn(move || {
-                'listen: while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                     let mut poll = libc::pollfd {
                         fd: listener.as_raw_fd(),
                         events: libc::POLLIN,
@@ -224,98 +266,19 @@ impl Service {
                     if unsafe { libc::poll(&mut poll, 1, -1) } <= 0 {
                         continue;
                     }
-                    // Drain every connection already queued. Leaving them
-                    // there resets the next fork child's carrier connect.
+                    // Only accept on this thread. Starting a worker here
+                    // lets the backlog fill, and the fork child's connect
+                    // is reset.
                     loop {
                         let (server, _) = match listener.accept() {
                             Ok(value) => value,
                             Err(_) => break,
                         };
                         if worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-                            break 'listen;
+                            return;
                         }
-                        let retained = match server.try_clone() {
-                            Ok(stream) => stream,
-                            Err(_) => continue,
-                        };
-                        worker_streams.lock().unwrap().push(retained);
-                        if let Ok(handle) = std::thread::Builder::new()
-                            .name("socket-scm-control".into())
-                            .spawn(move || {
-                                let _queue_root =
-                                    match aim_storage::socket_queue_root::SocketQueueRoot::new(
-                                        server.as_fd(),
-                                    ) {
-                                        Ok(root) => root,
-                                        Err(_) => return,
-                                    };
-                                let mut peer_uid = 0;
-                                let mut peer_gid = 0;
-                                if unsafe {
-                                    aim_storage::host::getpeereid(server.as_raw_fd(), &mut peer_uid, &mut peer_gid)
-                                } < 0
-                                    || peer_uid != uid
-                                {
-                                    return;
-                                }
-                                // An unconsumed EAGAIN after readiness is XNU's DONTWAIT receive-lock
-                                // contention (soreceive's sblock), not a failed hello.
-                                loop {
-                                    if wait_frame(server.as_raw_fd(), 16, 1000).is_err() {
-                                        return;
-                                    }
-                                    let mut hello = [0; 16];
-                                    match crate::proxy_file::receive_flags_phase(
-                                        server.as_raw_fd(),
-                                        &mut hello,
-                                        libc::MSG_DONTWAIT,
-                                    ) {
-                                        Ok((count, descriptor)) => {
-                                            if count != 16 || descriptor.is_some() || hello != nonce {
-                                                return;
-                                            }
-                                            break;
-                                        }
-                                        Err(failure)
-                                            if !failure.consumed
-                                                && matches!(
-                                                    failure.error.kind(),
-                                                    io::ErrorKind::WouldBlock
-                                                        | io::ErrorKind::Interrupted
-                                                ) =>
-                                        {
-                                            continue;
-                                        }
-                                        Err(_) => return,
-                                    }
-                                }
-                                let ready = [0x52u8];
-                                if unsafe {
-                                    libc::send(server.as_raw_fd(), ready.as_ptr().cast(), 1, 0)
-                                } != 1
-                                {
-                                    return;
-                                }
-                                let timeout = libc::timeval {
-                                    tv_sec: 1,
-                                    tv_usec: 0,
-                                };
-                                if unsafe {
-                                    libc::setsockopt(
-                                        server.as_raw_fd(),
-                                        libc::SOL_SOCKET,
-                                        libc::SO_SNDTIMEO,
-                                        (&timeout as *const libc::timeval).cast(),
-                                        std::mem::size_of_val(&timeout) as u32,
-                                    )
-                                } < 0
-                                {
-                                    return;
-                                }
-                                serve_channel(server, _queue_root);
-                            })
-                        {
-                            worker_handles.lock().unwrap().push(handle);
+                        if accepted_tx.send(server).is_err() {
+                            return;
                         }
                     }
                 }
@@ -326,6 +289,7 @@ impl Service {
             identity,
             stop,
             thread: Some(thread),
+            spawner: Some(spawner),
             streams,
             workers,
         })
@@ -334,6 +298,131 @@ impl Service {
         &self.endpoint
     }
 }
+/// Start `socket-scm-control` without closing `server` if the thread
+/// cannot be created. The closure does not own the socket until `send`.
+fn spawn_control(
+    server: UnixStream,
+    nonce: [u8; 16],
+    uid: u32,
+    streams: std::sync::Arc<Mutex<Vec<UnixStream>>>,
+) -> Result<std::thread::JoinHandle<()>, UnixStream> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = match std::thread::Builder::new()
+        .name("socket-scm-control".into())
+        .spawn(move || {
+            if let Ok(server) = rx.recv() {
+                serve_accepted(server, nonce, uid, streams);
+            }
+        }) {
+        Ok(handle) => handle,
+        Err(_) => return Err(server),
+    };
+    match tx.send(server) {
+        Ok(()) => Ok(handle),
+        Err(returned) => Err(returned.0),
+    }
+}
+
+/// The hello completes before the connection is retained. An early return
+/// drops the only fd, so the fork child sees the peer close and retries,
+/// instead of waiting out a deadline on a socket nobody reads.
+fn serve_accepted(
+    server: UnixStream,
+    nonce: [u8; 16],
+    uid: u32,
+    streams: std::sync::Arc<Mutex<Vec<UnixStream>>>,
+) {
+    let queue_root = match carrier_queue_root(server.as_fd()) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("socket carrier queue root: {error}");
+            return;
+        }
+    };
+    let mut peer_uid = 0;
+    let mut peer_gid = 0;
+    if unsafe { aim_storage::host::getpeereid(server.as_raw_fd(), &mut peer_uid, &mut peer_gid) }
+        < 0
+        || peer_uid != uid
+    {
+        return;
+    }
+    // An unconsumed EAGAIN after readiness is XNU's DONTWAIT receive-lock
+    // contention (soreceive's sblock), not a failed hello.
+    loop {
+        if wait_frame(server.as_raw_fd(), 16, 1000).is_err() {
+            return;
+        }
+        let mut hello = [0; 16];
+        match crate::proxy_file::receive_flags_phase(
+            server.as_raw_fd(),
+            &mut hello,
+            libc::MSG_DONTWAIT,
+        ) {
+            Ok((count, descriptor)) => {
+                if count != 16 || descriptor.is_some() || hello != nonce {
+                    return;
+                }
+                break;
+            }
+            Err(failure)
+                if !failure.consumed
+                    && matches!(
+                        failure.error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+            {
+                continue;
+            }
+            Err(_) => return,
+        }
+    }
+    let timeout = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 0,
+    };
+    if unsafe {
+        libc::setsockopt(
+            server.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&timeout as *const libc::timeval).cast(),
+            std::mem::size_of_val(&timeout) as u32,
+        )
+    } < 0
+    {
+        return;
+    }
+    let ready = [0x52u8];
+    if unsafe { libc::send(server.as_raw_fd(), ready.as_ptr().cast(), 1, 0) } != 1 {
+        return;
+    }
+    // Held only for the live channel, so Service's drop can wake it.
+    // A handshake that returned above did not leave this fd open.
+    if let Ok(retained) = server.try_clone() {
+        streams.lock().unwrap().push(retained);
+    }
+    serve_channel(server, queue_root);
+}
+
+fn carrier_queue_root(
+    server: BorrowedFd<'_>,
+) -> io::Result<aim_storage::socket_queue_root::SocketQueueRoot> {
+    let mut last = io::Error::from_raw_os_error(libc::EIO);
+    for attempt in 0..8 {
+        match aim_storage::socket_queue_root::SocketQueueRoot::new(server) {
+            Ok(root) => return Ok(root),
+            Err(error) => {
+                last = error;
+                if attempt + 1 < 8 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
 impl Drop for Service {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
@@ -343,6 +432,11 @@ impl Drop for Service {
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
                 eprintln!("socket SCM listener unwound");
+            }
+        }
+        if let Some(spawner) = self.spawner.take() {
+            if spawner.join().is_err() {
+                eprintln!("socket SCM spawner unwound");
             }
         }
         for stream in self.streams.lock().unwrap().drain(..) {
@@ -936,6 +1030,26 @@ pub(crate) mod tests {
                 .raw_os_error(),
             Some(libc::ECONNRESET)
         );
+    }
+
+    /// A handshake that does not finish closes the accepted socket and
+    /// retains nothing. The fork child sees the peer close and retries.
+    /// The socket is not left open for the authentication deadline.
+    #[test]
+    fn an_unfinished_handshake_closes_the_socket_and_retains_nothing() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let streams = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let handle = super::spawn_control(server, [0; 16], u32::MAX, streams.clone()).unwrap();
+        let mut poll = libc::pollfd {
+            fd: client.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+        assert!(ready > 0, "the accepted socket stayed open");
+        assert_ne!(poll.revents & (libc::POLLHUP | libc::POLLERR), 0);
+        handle.join().unwrap();
+        assert!(streams.lock().unwrap().is_empty());
     }
     pub(crate) fn receive_ready(channel: i32) -> io::Result<Reply> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);

@@ -399,12 +399,15 @@ pub fn errno_name(e: i32) -> &'static str {
         28 => "ENOSPC",
         29 => "ESPIPE",
         30 => "EROFS",
+        32 => "EPIPE",
         34 => "ERANGE",
         38 => "ENOSYS",
         40 => "ELOOP",
         61 => "ENODATA",
         95 => "EOPNOTSUPP",
         104 => "ECONNRESET",
+        107 => "ENOTCONN",
+        110 => "ETIMEDOUT",
         _ => "E?",
     }
 }

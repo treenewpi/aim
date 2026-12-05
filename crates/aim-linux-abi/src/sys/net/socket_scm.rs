@@ -40,7 +40,14 @@ pub(crate) fn reset() {
     CHANNEL.lock().unwrap().endpoint = None;
 }
 
+/// The Linux errno of a carrier `io::Error`. A deadline with no raw code
+/// is `ETIMEDOUT` (110). It is not `EIO`: that collapse made the fork
+/// child's `socket carrier initialization` line print errno 5 for a wait
+/// that simply expired.
 fn io(error: std::io::Error) -> Errno {
+    if error.raw_os_error().is_none() && error.kind() == std::io::ErrorKind::TimedOut {
+        return errno::from_darwin(libc::ETIMEDOUT);
+    }
     errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
 }
 fn connect(fd: i32, endpoint: &aim_binder_host::socket_scm::Endpoint) -> Result<(), Errno> {
@@ -157,23 +164,33 @@ struct Reply {
     receipt: Option<aim_storage::socket_inode::Receipt>,
     class: u32,
 }
-/// Linux `ECONNRESET` or `ECONNREFUSED` from the carrier handshake.
-/// Darwin's raw `ECONNRESET` is 54; the value here has been through
-/// [`errno::from_darwin`] and is the Linux number (104).
-fn carrier_reset(error: Errno) -> bool {
-    error == errno::from_darwin(libc::ECONNRESET) || error == errno::from_darwin(libc::ECONNREFUSED)
+/// The peer closed the carrier handshake. `connect` reports that as
+/// Linux `ECONNRESET` (104, `from_darwin` of Darwin `ECONNRESET`).
+/// `send(MSG_NOSIGNAL)` of the hello reports the same close as Linux
+/// `EPIPE` (32). `ECONNREFUSED` is the listener not taking the connect.
+/// A persistent one of these stays that errno.
+fn carrier_peer_closed(error: Errno) -> bool {
+    error == errno::from_darwin(libc::ECONNRESET)
+        || error == errno::from_darwin(libc::ECONNREFUSED)
+        || error == errno::from_darwin(libc::EPIPE)
 }
 
-/// `attempt` until it succeeds. A reset while the listener is still
-/// accepting is retried on a new socket. A reset that persists is that
-/// errno, not a successful carrier and not a different error.
+/// `attempt` until it succeeds. A peer close while the listener is still
+/// accepting is retried on a new socket. The errno that persists is
+/// returned as itself: 104 stays 104, 32 stays 32. `EIO` and a timeout
+/// are not retried and are not rewritten into a success.
 fn retry_carrier_reset(mut attempt: impl FnMut() -> Result<(), Errno>) -> Result<(), Errno> {
     const ATTEMPTS: u32 = 8;
     let mut last = errno::from_darwin(libc::ECONNRESET);
     for attempt_index in 0..ATTEMPTS {
         match attempt() {
             Ok(()) => return Ok(()),
-            Err(error) if carrier_reset(error) && attempt_index + 1 < ATTEMPTS => last = error,
+            Err(error) if carrier_peer_closed(error) && attempt_index + 1 < ATTEMPTS => {
+                last = error;
+                // The attempts are not the same instant. An immediate burst
+                // retried the handshake while the peer was still closed.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             Err(error) => return Err(error),
         }
     }
@@ -378,36 +395,61 @@ mod tests {
     use super::super::*;
     use super::*;
 
-    /// A reset while the carrier listener still accepts is retried.
-    /// A reset that persists stays Linux ECONNRESET (104 after
-    /// `from_darwin`), and any other errno is returned as itself.
+    /// A peer close during the carrier handshake is retried, whichever
+    /// syscall reported it. The errno that persists is the one reported:
+    /// connect's ECONNRESET stays 104, send's EPIPE stays 32. An
+    /// authentication deadline is Linux ETIMEDOUT (110), not EIO (5).
     #[test]
-    fn a_carrier_reset_is_retried_and_a_final_reset_stays_econnreset() {
+    fn a_carrier_peer_close_keeps_its_errno() {
         let reset = errno::from_darwin(libc::ECONNRESET);
+        let pipe = errno::from_darwin(libc::EPIPE);
         assert_eq!(reset, 104);
+        assert_eq!(pipe, 32);
         let mut tries = 0;
         retry_carrier_reset(|| {
             tries += 1;
-            if tries < 3 { Err(reset) } else { Ok(()) }
+            if tries < 3 {
+                Err(if tries == 1 { reset } else { pipe })
+            } else {
+                Ok(())
+            }
         })
         .unwrap();
         assert_eq!(tries, 3);
         tries = 0;
-        let persistent = retry_carrier_reset(|| {
+        let persistent_reset = retry_carrier_reset(|| {
             tries += 1;
             Err(reset)
         })
         .unwrap_err();
         assert_eq!(tries, 8);
-        assert_eq!(persistent, reset);
+        assert_eq!(persistent_reset, reset);
         tries = 0;
-        let other = retry_carrier_reset(|| {
+        let persistent_pipe = retry_carrier_reset(|| {
             tries += 1;
-            Err(errno::EPERM)
+            Err(pipe)
+        })
+        .unwrap_err();
+        assert_eq!(tries, 8);
+        assert_eq!(persistent_pipe, pipe);
+        tries = 0;
+        let io_error = retry_carrier_reset(|| {
+            tries += 1;
+            Err(errno::EIO)
         })
         .unwrap_err();
         assert_eq!(tries, 1);
-        assert_eq!(other, errno::EPERM);
+        assert_eq!(io_error, errno::EIO);
+        let timed_out = io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "socket SCM authentication timeout",
+        ));
+        assert_eq!(timed_out, errno::from_darwin(libc::ETIMEDOUT));
+        assert_eq!(timed_out, 110);
+        assert_eq!(
+            io(std::io::Error::from_raw_os_error(libc::EIO)),
+            errno::EIO
+        );
     }
 
     #[test]

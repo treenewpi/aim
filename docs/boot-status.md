@@ -773,33 +773,66 @@ not a boot. The archive is `/workspace/logs-boot-6bebd194.tar.gz`
 SHA256 `112f03a81dccddbc9c49999a97a6dcf69883040d152bf76195720f216302aee1`.
 The guest stderr extract is SHA256
 `79720def2d7707bf12f4eeee1c8a155ccb5d302a0a39d90d5f50dbb1dcef03b0`
-(1,467,995 lines). The parent-visible clone contract held: Broken pipe
-is 0, status 127 is 0, and a reserved pid that never becomes ready is
-not published. That is not sufficient. Init clone leaves are 96 successes
-and 590 failures of `-10` (`ECHILD`). The first failure enters at
-L1101789 (call 23945) and leaves at L1102179. kmsg L1102213 is
-`Could not start service 'vendor.ril-daemon' ... Failed to fork: No child processes`
-(590 such lines). `linux-run: socket carrier initialization: errno 104`
-appears 600 times, first at L1102107, immediately before L1102178
-`[linux-abi] clone: parent errno -10 (E?)`; the child has not run a
-guest syscall (599 such lines). 104 is Linux `ECONNRESET`
-(`errno::from_darwin` of Darwin `ECONNRESET`, not Darwin's raw 54). The
-socket carrier is the binder host's SCM stream a fork child opens in
-`init_binder` before any guest syscall. A readable hello shorter than
-its frame was classified as the peer's EOF, the host dropped the
-socket, and the child saw the reset. Clone is not dead after that: the
-last successful init clone is L1340112, pid 14438. Lookup did not hold.
-The first `newfstatat` of `persistent.sqlite` is `ENOENT` at L125528,
-and the linux-trace at L125527 is `area=image` with the host under
+(1,467,995 lines). Broken pipe lines on that run: 0. Status 127 lines: 0.
+A zero count is not a fix of the broken-pipe failure. A reserved pid that
+never becomes ready is not published. Init clone leaves are 96 successes
+and 590 failures. The clone leave is printed `-10 (E?)`, 599 times; that
+log does not name it `ECHILD`. Failed to fork is 590, which is correct.
+The first failure enters at L1101789 (call 23945) and leaves at L1102179.
+kmsg L1102213 is
+`Could not start service 'vendor.ril-daemon' ... Failed to fork: No child processes`.
+Socket-carrier lines are not all errno 104. As printed: errno 104 is 451,
+errno 107 is 134, and a few are 32 and 5. The first 104 is L1102107,
+immediately before L1102178 `[linux-abi] clone: parent errno -10 (E?)`.
+104 is Linux `ECONNRESET` (`errno::from_darwin` of Darwin `ECONNRESET`;
+Darwin's raw value is 54). 107 is Linux `ENOTCONN`. The socket carrier is
+the binder host's SCM stream a fork child opens in `init_binder` before
+any guest syscall. Clone is not dead after that: the last successful init
+clone is L1340112, pid 14438. Lookup did not hold. The first `newfstatat`
+of `persistent.sqlite` is `ENOENT` at L125528, and the linux-trace at
+L125527 is `area=image` with the host under
 `.../root/data/misc/keystore/persistent.sqlite`. `/data` is a writable
 directory. Create succeeded (`openat`=7 at L125535). The journal was
 created (`openat`=9) and `unlinkat` returned 0 at L125735.
 `newfstatat` of that journal is `EACCES` at L125765, and again at
 L125821, L125869, L125875, and L126010. keystore2 pid 14183 took signal
-6 at L207362. A name created in a searchable writable directory and then
-removed must be `ENOENT`, including when lookup of the parent would have
-chosen the image and the image host would have answered `EACCES`. That
-has not been remeasured. `/` lookup is not completed. This is not a boot.
+6 at L207362.
+`b9d17b1cef0ac9e10f3601a4099cfd250d3e48da` was remeasured on Mac. It is
+not a boot. The archive is `/workspace/logs-boot-b9d17b1.tar.gz` SHA256
+`eb0557512074f6446661fec8527519f9e47d0f81d8764526409638630c02332f`. The
+guest stderr extract is SHA256
+`10a4e3f2875cc0a7948ac1623478d22f18512a6dda2ba1028989ccb84067acb3`
+(1,791,827 lines). The lookup witness held. Journal `unlinkat`=0 at
+L215991, then `newfstatat` is `ENOENT` (post-unlink journal 14, wal 18).
+`EACCES` lines: 0. keystore2 pid 15868 has no Service signal or exit line
+and did not abort. The first `persistent.sqlite` linux-trace is still
+`area=image` at L127017. Clone is not cleared. Init pid 15846: clone
+ok=103, fail=16, every failure printed `clone(...) = -10 (ECHILD)`.
+Failed to fork: No child processes=16, first L1101267 `media.swcodec`.
+All-process clone leave `-10`=28, of which 16 are init. Socket carrier
+initialization=27, as printed: errno 104 (`ECONNRESET`)=19, first
+L1101209, immediately before the first init `ECHILD` at L1101250; errno
+5 (`EIO`)=7, first L1565892; errno 32 (`E?`)=1 at L1683498. There is no
+errno 107 on this run. Broken pipe lines: 0. Status 127 lines: 0. Neither
+count is a fix of the broken-pipe failure. `vendor.ril-daemon` started
+pid 15946 at L1100758 and has no later Service exit or fail line in this
+log. `app_process64` `execve`=3 (pids 15898 at L850857, 15937 at
+L1087049, 15968 at L1701210). All three zygote pids received signal 9
+(L883064, L1574825, L1732660). A fourth zygote start at L1783185 then
+Failed to fork at L1783256. The first init failure is L1101250; the first
+success after it is L1574851 pid 15954; the last successful init clone is
+L1787027 pid 15993. Those three carrier errnos are one handshake that
+did not finish: 104 is `connect` seeing the peer reset, 32 is `send` of
+the hello seeing that same close as `EPIPE` (the name table had no 32, so
+the line prints `E?`), and 5 is the authentication deadline reported as
+`EIO` because the timeout has no raw errno. The child then never becomes
+ready, and the parent's clone returns `-10`. netd pid 15896 took signal
+6 at L882927, the first of the remaining aborts; pids 15944 and 15969
+later exited status 1. The first zygote signal 9 follows that netd abort.
+No tombstone text for it is in these lines. The accept path no longer
+starts the worker, a spawn that fails does not close the accepted socket,
+and a deadline is `ETIMEDOUT` rather than `EIO`. That has not been
+remeasured. `/` lookup is not completed. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

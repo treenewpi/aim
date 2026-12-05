@@ -107,11 +107,14 @@ The design is the one Cygwin uses on Windows. The parent spawns a fresh
    wait. `fork` returns the child pid once the child has restored the copied
    task state and acknowledged that it is ready to resume. Opening the
    socket carrier (the binder host's SCM stream) is part of becoming
-   ready: a short hello is not a dropped connection, and a reset while
-   the listener still accepts is retried. If the carrier still cannot be
-   opened, that acknowledgement never arrives, the parent reaps the
-   reserved pid, and `fork` returns an error. The parent does not observe
-   a pid whose process has already exited. A parent that exits, execs
+   ready. The listener only accepts; a worker is started off that path,
+   and a thread that cannot be created does not close the accepted
+   socket. A peer close during the hello is retried whether `connect`
+   reports `ECONNRESET` or `send` reports `EPIPE`. A deadline is
+   `ETIMEDOUT`, not `EIO`. If the carrier still cannot be opened, that
+   acknowledgement never arrives, the parent reaps the reserved pid, and
+   `fork` returns an error. The parent does not observe a pid whose
+   process has already exited. A parent that exits, execs
    or dies of a signal waits for its other handovers (`wait_handovers`),
    since those children cannot start without it.
 6. **The child** maps every entry at its address. Only the heap window is
