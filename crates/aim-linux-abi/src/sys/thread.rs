@@ -469,18 +469,23 @@ fn alloc_tid(
 }
 
 /// Make the calling host thread a guest thread with context `ctx` (which
-/// has no thread yet): the first becomes the main thread (tid = pid).
+/// has no thread yet): the first becomes the main thread. Its guest tid is
+/// the process's guest pid. The thread table stays keyed by the host pid.
 pub fn register_current(ctx: *mut GuestContext, stacks: HostStacks) {
+    let host = pid();
+    let visible = super::pidns::guest_pid(host).unwrap_or(host);
     let th = with_table_mut(|t| {
         let reservation = t
-            .contains_key(&pid())
+            .contains_key(&host)
             .then(|| alloc_tid(t).expect("no free tid"));
-        let tid = reservation.as_ref().map_or(pid(), |r| r.tid);
+        let main = reservation.is_none();
+        let tid = reservation.as_ref().map_or(host, |r| r.tid);
         let th = Arc::new(Thread::new(tid, ctx, 0, reservation));
         t.insert(tid, th.clone());
         super::procrec::thread(tid, 0, &[0; 16]);
-        th
+        (th, main)
     });
+    let (th, main) = th;
     th.sched.host_stale.store(true, SeqCst);
     *th.stacks.lock().unwrap() = Some(stacks);
     // SAFETY: pthread_self is always valid.
@@ -490,7 +495,10 @@ pub fn register_current(ctx: *mut GuestContext, stacks: HostStacks) {
     crate::vfs::note_leader(th.tid);
     // SAFETY: `ctx` is the caller's fresh context.
     unsafe {
-        (*ctx).tid = th.tid as u64;
+        // The main thread's Linux tid is the process's guest pid. The table
+        // stays keyed by the host pid. A fork child restores that table after
+        // this call and publishes the guest tid again before guest code runs.
+        (*ctx).tid = if main { visible as u64 } else { th.tid as u64 };
         (*ctx).attn = &th.sig.attn;
         (*ctx).thread = Arc::into_raw(th);
     }

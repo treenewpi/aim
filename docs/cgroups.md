@@ -81,7 +81,10 @@ v1, and no memory controller is advertised. `/proc/cgroups` lists those
 three v1 controllers (`proc_cgroupstats_show`): a controller that is not
 mounted has hierarchy 0 and is enabled, and cgroup2 is not a line in that
 file. SetupCgroups mounts the v2 hierarchy at `/sys/fs/cgroup` and each v1
-controller at its `cgroups.json` path. The mount is the hierarchy the
+controller at its `cgroups.json` path only when the caller is pid 1 in
+the guest namespace. The `525d4cc` remasure reached the `/proc/cgroups`
+probe and did not mount, because init's `getpid` was not 1; that
+remasure is in `docs/boot-status.md`. The mount is the hierarchy the
 control files are filled into. An absent path stays `ENOENT`. Freezing is unavailable:
 `task_suspend` would also suspend the in-process agent needed to unfreeze;
 selective `thread_suspend` cannot preserve Linux freezer wakeup, fork and

@@ -733,8 +733,11 @@ is `EIO`. Preinstalled bootstrap apexes do not load that table.
   (`kill` and its group and `-1` forms, `tgkill`, pidfds, `sched_*`,
   `*priority`, `getpgid`/`setpgid`/`getsid`, `capget`, `process_vm_*`)
   see its processes only, and a Mac process is ESRCH (`sys/pidns.rs`);
-  a parent outside (guest-init) is 0 for `getppid`. Guest pids are host
-  pids. A `linux-run` started without a table (tests,
+  a parent outside (guest-init) is 0 for `getppid`. The process that
+  starts the namespace is guest pid 1. A forked child's guest pid is a
+  translation of its by-pid entry: `clone` returns it, and `getpid`,
+  `gettid`, `getppid`, and `/proc` report it. A process with no
+  translation keeps its host pid. A `linux-run` started without a table (tests,
   a debugging shell) gets a private one: a namespace of itself and its
   descendants, which die with it as with a namespace's init. A shell joins
   a boot's namespace with `--by-pid <runtime>/identity/by-pid`. Between

@@ -934,9 +934,46 @@ L1086497 did not open `/sys/fs/cgroup` and is not this chain. `/proc/cgroups`
 is now a procfs file of the v1 controllers this layer implements (`blkio`,
 `cpu`, `cpuset`). `mount` of `cgroup2` installs that hierarchy, and `mount`
 of `cgroup` or `cpuset` installs a v1 hierarchy this layer implements. A
-controller that is not implemented does not mount. This has not been
-remeasured. Broken pipe, keystore2, and `/` lookup stay as the paragraph
-above left them. This is not a boot.
+controller that is not implemented does not mount. The remasure of that
+code is the next paragraph. Broken pipe, keystore2, and `/` lookup stay as
+the paragraph above left them. This is not a boot.
+`525d4cc5d9dd895757ffcf5da35585c69b25eda0` was remeasured on Mac. It is
+not a boot. There is no `system_server` execve and no `boot_completed`.
+The archive is `/workspace/logs-boot-525d4cc.tar.gz` SHA256
+`1e3f37f57a9a1bb4d669ec592c6b6f5f226576cd82685e432368d938f31cab3c`. The
+sidecar is SHA256
+`e4b1cdd3cf0ed053f04a28cc0788e34e2cdf8ef7589a428cccafe3865ed47910`
+(byte-identical to the inner archive, 91/91). Parent
+`9b1a553d35041a8c1b3e94e9efeabc75efe0e6b7`, worktree clean. `Cargo.lock`
+SHA256 `7c5398c25903c8b014fdb094b5113fc2b4195ccff481b01f48678bf12cde1ac5`.
+`linux-run` SHA256
+`481c62c6f53d6e3ce31feebec51b775a97596edc1277569f7ce783469d65105a`,
+size 7607296. Elapsed 1.740s. Init start 21:09:39.260 Asia/Kuala_Lumpur /
+22:09:39.260 JST (the meta 22:09:41 JST is the end). The guest requested
+reboot `bootloader,bootstrap-apexd-failed`. `SetupCgroups` is at L18392.
+`faccessat("/proc/cgroups", F_OK)` returns 0 at L18396–18399, and there is
+no linux-trace `area=image` for that path. kmsg
+`Cgroups support in kernel is not enabled` is 0. Nothing in the log mounts
+cgroup2, cgroup, or cpuset. The next kmsg, L18405, is
+`Cgroup setup can be done only by init process`: init's `getpid` is 22001
+(L6 and L3417), `gettid` is 22001 at L18394–18395, and no `getpid` in the
+log is 1. Children see host pids too (`getpid` 22004, 22005, 22006). The
+same hole was already present on `7f1196c`, where init's `getpid` was
+18768; `SetupCgroups` returned earlier there because `/proc/cgroups` was
+`ENOENT`, so the pid check was never reached. L18408
+`Failed to setup cgroups: No such file or directory` is not a separate
+missing cgroup file at that instant. `/proc/kallsyms` failed `ENOENT` at
+L18387 just before `SetupCgroups`, and a false return from `CgroupSetup`
+can leave that errno. Because `SetupCgroups` never mounted,
+`/sys/fs/cgroup` stayed `ENOENT` (`area=kernfs`) at L20193–20195 and
+L20260–20262. `mkdirat("/sys/fs/cgroup/system/uid_0")` is `ENOENT` twice.
+`createProcessGroup` for apexd-bootstrap failed, and that service's
+`reboot_on_failure` rebooted the guest. That is a witness of the skipped
+mount. The counts in the `7f1196c` paragraph above are unchanged. Broken
+pipe and keystore2 did not start on this short run; neither is fixed.
+`/` lookup is not completed. The process that execs init is guest pid 1 in
+the namespace, and `clone` returns the child's guest pid. That translation
+has not been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

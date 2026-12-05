@@ -775,8 +775,14 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
                 crate::diag!("[linux-abi] clone: parent pty inherit errno {error}");
                 return Err(-(error as i64));
             }
+            if let Err(error) = crate::sys::pidns::assign_guest_pid(pid) {
+                abandon(pid, port);
+                crate::diag!("[linux-abi] clone: parent guest pid errno {error}");
+                return Err(error);
+            }
             if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
                 let error = errno::last();
+                let _ = crate::sys::pidns::release_guest_pid(pid);
                 abandon(pid, port);
                 return Err(-(error as i64));
             }
@@ -875,6 +881,7 @@ fn commit_clone(pid: i32, ready: &HandoverReady) -> Result<i32, i64> {
 }
 
 fn roll_back_reserved_child(pid: i32) {
+    let _ = crate::sys::pidns::release_guest_pid(pid);
     let process = aim_storage::process_namespace::ProcessIdentity::running(pid).ok();
     let table = crate::sys::cred::by_pid_dir().cloned();
     // SAFETY: the pid was reserved by this process's posix_spawn.

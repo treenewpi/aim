@@ -166,6 +166,7 @@ pub(crate) use fork::state as fork_state;
 pub use mem::account_image;
 pub use mem::init_brk;
 pub use mem::run_deferred_unmaps;
+pub(crate) use pidns::guest_pid;
 pub use pidns::enter as enter_pid_namespace;
 pub use pidns::leave as leave_pid_namespace;
 pub use pidns::new_table as new_pid_namespace;
@@ -527,9 +528,9 @@ fn handle(ctx: &mut GuestContext, nr: u64, a: [u64; 6]) -> i64 {
         }
         435 => thread::clone3(ctx, a),
         163 | 164 | 261 => cred::prlimit(nr, a),
-        172 => process::getpid_tgid(),
+        172 => process::guest_getpid(),
         173 => process::getppid(),
-        178 => thread::gettid(),
+        178 => process::guest_tid(),
         // signals
         129 => signal::kill(a),
         130 | 131 => signal::tgkill(nr, a),

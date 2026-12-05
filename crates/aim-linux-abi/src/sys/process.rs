@@ -60,6 +60,20 @@ pub fn getpid_tgid() -> i64 {
     super::procrec::own_tgid().map_or_else(getpid, |g| g as i64)
 }
 
+/// getpid(2) as the guest observes it: the namespace translation of the
+/// thread group's host pid.
+pub fn guest_getpid() -> i64 {
+    let host = getpid_tgid();
+    super::pidns::guest_pid(host as i32).unwrap_or(host as i32) as i64
+}
+
+/// gettid(2) as the guest observes it. The main thread's tid is the
+/// process's guest pid. An allocated thread id is already a guest id.
+pub fn guest_tid() -> i64 {
+    let tid = gettid() as i32;
+    super::pidns::guest_pid(tid).unwrap_or(tid) as i64
+}
+
 /// getppid: 0 for a parent outside the pid namespace (guest-init, the
 /// shell that started a standalone linux-run), as Linux reports a parent
 /// in an ancestor namespace.

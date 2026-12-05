@@ -79,8 +79,9 @@ pub static mut LINUX_ABI_PID: u64 = 0;
 /// This process is a thread of process `tgid`: getpid(2) answers it.
 pub fn set_thread_group(tgid: i32) {
     // SAFETY: written before the process's guest code runs (the fork
-    // child's resume).
-    unsafe { LINUX_ABI_PID = tgid as u64 };
+    // child's resume). The stored id is the guest pid of that group.
+    let visible = crate::sys::guest_pid(tgid).unwrap_or(tgid);
+    unsafe { LINUX_ABI_PID = visible as u64 };
 }
 
 /// Full guest register state saved at a syscall boundary. The fields up to
@@ -375,7 +376,8 @@ pub fn init_thread() -> *mut GuestContext {
     // first thread (a later one keeps a thread group set since).
     unsafe {
         if LINUX_ABI_PID == 0 {
-            LINUX_ABI_PID = libc::getpid() as u64;
+            let host = libc::getpid();
+            LINUX_ABI_PID = crate::sys::guest_pid(host).unwrap_or(host) as u64;
         }
     }
     let stack = map_anon(HOST_STACK_SIZE, libc::PROT_READ | libc::PROT_WRITE);

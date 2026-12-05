@@ -218,7 +218,10 @@ rlimit	13	40	40
   goes when a parent in the namespace reaps
   the process (until then it is a zombie there, whose uid SIGCHLD and
   `waitid` report), or when the process exits otherwise. The by-pid
-  directory is the process table for peer credentials:
+  directory is the process table for peer credentials. It stays keyed by
+  host pid. The guest pid reported for an entry is the namespace
+  translation of that host pid (the process that starts the namespace is
+  1; a forked child is the guest pid `clone` returned):
   - `SO_PEERCRED` and `SCM_CREDENTIALS` on AF_UNIX sockets must report the
     peer's guest pid, uid and gid from there (`LOCAL_PEERPID` →
     `by-pid/<pid>`).

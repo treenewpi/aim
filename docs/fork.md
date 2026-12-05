@@ -104,7 +104,7 @@ The design is the one Cygwin uses on Windows. The parent spawns a fresh
 5. **Handover.** A host thread of the parent serves the port. The child
    sends its reply port and receives the memory entries and the blob in one
    message. If the child dies first, a no-senders notification ends the
-   wait. `fork` returns the child pid once the child has restored the copied
+   wait. `fork` returns the child's guest pid once the child has restored the copied
    task state and acknowledged that it is ready to resume. Opening the
    socket carrier (the binder host's SCM stream) is part of becoming
    ready. The listener accepts only while a handshake slot is free, so

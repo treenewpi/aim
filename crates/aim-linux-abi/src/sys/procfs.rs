@@ -1508,12 +1508,15 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                 }
                 Node::Dir(e)
             }
-            "self" if tail.is_empty() => Node::Link(me.to_string()),
+            "self" if tail.is_empty() => {
+                Node::Link(super::pidns::guest_pid(me).unwrap_or(me).to_string())
+            }
             "mounts" if tail.is_empty() => Node::Link("self/mounts".into()),
             "net" if tail.is_empty() => Node::Link("self/net".into()),
             "net" => return pid_node(me, &format!("net/{tail}"), None, listed),
             "thread-self" if tail.is_empty() => {
-                Node::Link(format!("{me}/task/{}", super::process::gettid()))
+                let shown = super::pidns::guest_pid(me).unwrap_or(me);
+                Node::Link(format!("{shown}/task/{}", super::process::guest_tid()))
             }
             "self" => return pid_node(me, tail, None, listed),
             "thread-self" => {
