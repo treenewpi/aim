@@ -17,6 +17,7 @@ writes.
 | The guest's IPv6 addresses standing for the Mac's (NAT66) | `sys/nat66.rs` |
 | The Mac's network: default routes, addresses, gateways, MTU, DNS servers; watching it | `crates/aim-uplink` (also the app host's `connectivity`); the test hook, the lease and the advertisement: `sys/uplink.rs` |
 | NETLINK_ROUTE: dumps, changes, group announcements | `sys/netlink.rs` |
+| xtables (`IPPROTO_RAW` raw socket, `IPT_SO_*` / `IP6T_SO_*`) | `sys/xtables.rs` |
 | AF_PACKET SOCK_RAW and classic BPF filters | `sys/packet.rs` |
 | `eth0`'s virtual router: DHCP and ARP | `sys/dhcp.rs` |
 | Interface ioctls (`SIOCGIFFLAGS`, `SIOCSIFADDR`, `SIOCGIFINDEX`, ...) | `netif::ioctl` |
@@ -185,8 +186,20 @@ process looks at the devices, which a process following the Mac's network
 does every 2 s. FIB rules and routes added with RTM_NEWRULE and
 RTM_NEWROUTE are recorded and returned by a later dump; deleting one
 removes that record. The table starts empty. The host still routes
-every socket. RTM_GETNEIGH dumps nothing. Other requests are
-EOPNOTSUPP, other netlink families EPROTONOSUPPORT.
+sockets that carry traffic. RTM_GETNEIGH dumps nothing. Other requests are
+EOPNOTSUPP, other netlink families EPROTONOSUPPORT. `NETLINK_NFLOG` and
+`NETLINK_NETFILTER` stay `EPROTONOSUPPORT`.
+
+**xtables.** An `AF_INET` or `AF_INET6` `SOCK_RAW` `IPPROTO_RAW` socket is
+not a host raw socket. Creating it takes `CAP_NET_RAW`. `IPT_SO_GET_INFO`
+and `IPT_SO_GET_ENTRIES` (and the `IP6T_SO_*` forms) return the recorded
+table. The first use of a built-in name (`filter`, `nat`, `mangle`,
+`raw`, `security`) records the kernel's initial policy entries, the same
+ones `table_init` installs; an unknown name is `ENOENT`. `IPT_SO_SET_REPLACE`
+and `IPT_SO_SET_ADD_COUNTERS` take `CAP_NET_ADMIN` and record what they
+were given, which a later get returns. No other ruleset is seeded. A
+sockopt outside those commands is `ENOPROTOOPT`. Other `SOCK_RAW`
+protocols are still host sockets.
 
 **IPv6 configuration.** `/proc/sys/net/ipv6/conf/{all,default,lo,eth0}`
 hold Linux 6.6's per-device IPv6 configuration (`ipv6_devconf`, and

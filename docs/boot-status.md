@@ -1150,6 +1150,36 @@ Hypothesis, not log-proven: status 2 is `RouteController::Init`. A
 completed rule or route add now records the state a later dump returns,
 and an unimplemented netlink type still returns an error. This has not
 been remeasured. This is not a boot.
+`85a8ec210f3912c29587e06a0d78f1180e44ef41` was remeasured on Mac. It is
+not a boot, and it is not a fix for the status 2 stop above. Parent
+`fd81df53e96d9167822b791c5886b49337eedd74`. The complete guest stderr
+SHA256 is
+`bd096cd6b4316b76c3f412499e2e233230c2760e8b06626796972a72ca647bbf`
+(402368524 lines). netd exits with `exit_group(0x1)`; kmsg status is 1.
+28 of 29 execve hosts had finished; the 29th was still running at the
+outer 660s timeout. Every `exit_group(0x2)` enter (1204 unique hosts) is
+`/system/bin/iptables-restore` (672) or `/system/bin/ip6tables-restore`
+(532). None are netd. First netd is host 37128 / guest 46. It forked 43
+children and `wait4`-reaped all of them, then `exit_group(0x1)` at
+L14636262. First `iptables-restore` is host 37133, execve at L871388:
+`socket(AF_INET, SOCK_RAW|SOCK_CLOEXEC, IPPROTO_RAW)` returns EPERM twice
+(L878971, L878979), then the payload `iptables-restore v1.8.11 (legacy):
+iptables-restore: unable to initialize table 'filter'` and `Error
+occurred at line: 1`, then `exit_group(0x2)` at L879005. First
+`ip6tables-restore` is host 37134: the same with `AF_INET6`, then
+`exit_group(0x2)` at L883429. netd `wait4`s those pids at L883237 and
+L888962 and continues through the remaining children (last wait
+L14609343, host 37177). netd itself has no captured "Failed to
+initialize" payload, so a BandwidthController failure is not a confirmed
+cause of status 1. Every such child failed the same way. After the last
+wait, also observed: an ioctl ENODEV, `openat("/sys/class/net")` ENOENT,
+and `socket(AF_NETLINK, SOCK_DGRAM|SOCK_CLOEXEC, NETLINK_NFLOG)` and
+`NETLINK_NETFILTER` returning -93 `EPROTONOSUPPORT`. Those are later
+observations, not a proven cause of the exit, and those netlink families
+are not reported successful. An `IPPROTO_RAW` raw socket is now the
+xtables socket: a completed replace is what a later get returns, and the
+kernel's initial policy entries are recorded the first time a built-in
+table is named. This has not been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

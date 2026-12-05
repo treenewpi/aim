@@ -94,6 +94,7 @@ mod netif;
 mod netlink;
 mod netlink_audit;
 mod netlink_fib;
+mod xtables;
 mod packet;
 mod park;
 mod pidns;
