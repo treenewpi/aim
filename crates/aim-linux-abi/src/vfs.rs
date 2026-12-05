@@ -693,6 +693,15 @@ struct NamespaceView {
 static NAMESPACE_VIEW: Mutex<Option<NamespaceView>> = Mutex::new(None);
 static NAMESPACE_REFRESH: Mutex<()> = Mutex::new(());
 thread_local! {static REPLAYING_NAMESPACE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+/// Mounts a namespace replay is building. The live table stays the last
+/// complete generation until [`apply_namespace_state`] publishes this vec
+/// in one write. A lookup on another thread must not observe the base map
+/// or the original `/apex` tmpfs after that directory's bootstrap bind has
+/// already been the visible mount.
+thread_local! {
+    static STAGED_MOUNTS: std::cell::RefCell<Option<Vec<Mount>>> =
+        const { std::cell::RefCell::new(None) };
+}
 /// A new mount namespace's id: the process, the time, and a count of this
 /// process's own, so two clones made within the clock's resolution (a
 /// microsecond) differ, as do those of a later process with the same pid
@@ -1494,6 +1503,36 @@ impl FsShare {
     }
 }
 
+/// Look up `path` on another thread that walks this thread's mount
+/// namespace. The count of hits whose host is under `original` is how a
+/// torn replay shows the superseded `/apex` tmpfs.
+#[cfg(test)]
+pub(crate) fn testing_watch_lookup(
+    path: &'static str,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    hits: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    samples: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    original: PathBuf,
+) -> std::thread::JoinHandle<()> {
+    let ns = current_mount_namespace();
+    std::thread::spawn(move || {
+        store_task(TaskState {
+            fs: Arc::new(SharedFs {
+                users: AtomicU32::new(1),
+                cwd: Mutex::new("/".into()),
+            }),
+            ns,
+        });
+        while !stop.load(Ordering::Relaxed) {
+            let (host, _) = lookup(path);
+            samples.fetch_add(1, Ordering::Relaxed);
+            if host.starts_with(&original) {
+                hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    })
+}
+
 /// One extra `fs->users` and a hold on the namespace at this moment, the
 /// way a `CLONE_FS` sibling still lives in the pre-`unshare` namespace.
 #[cfg(test)]
@@ -1549,7 +1588,20 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
     let mut base = base;
     base.extend(input_mount());
     base.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
-    *vfs().mounts.write().unwrap() = base;
+    // Replay used to replace the live table with this base and then insert
+    // each event under its own lock. A lookup in that gap observed the
+    // original `/apex` tmpfs (`tmpfs/<pid>.N`) for a path the bootstrap
+    // bind, and then the ext4, already covered. The staged vec is private
+    // to this thread. Other threads keep walking the previous complete
+    // table until the assignment below.
+    STAGED_MOUNTS.with(|cell| *cell.borrow_mut() = Some(base));
+    struct DropStaging;
+    impl Drop for DropStaging {
+        fn drop(&mut self) {
+            STAGED_MOUNTS.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _staging = DropStaging;
     for event in state.events {
         if let Some(guest) = event.strip_prefix("remove\t") {
             remove_mount(guest)?;
@@ -1632,6 +1684,10 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
                 .iter()
                 .any(|record| record.guest == mount.guest && Path::new(&record.host) == mount.host)
     });
+    let finished = STAGED_MOUNTS
+        .with(|cell| cell.borrow_mut().take())
+        .ok_or(errno::EIO)?;
+    *vfs().mounts.write().unwrap() = finished;
     Ok(())
 }
 fn publish_mount_policy(guest: &str) -> Result<(), Errno> {
@@ -2029,25 +2085,66 @@ impl MountTable {
         Self
     }
     fn read(&self) -> std::sync::LockResult<MountsRead<'static>> {
+        if let Some(mounts) = staged_mounts_ref() {
+            return Ok(MountsRead {
+                inner: MountAccess::Staged(mounts),
+            });
+        }
         let ns = current_mount_namespace();
         match detach_read(&ns) {
-            Ok(guard) => Ok(MountsRead { guard, _ns: ns }),
+            Ok(guard) => Ok(MountsRead {
+                inner: MountAccess::Live { guard, _ns: ns },
+            }),
             Err(error) => {
                 let guard = error.into_inner();
-                Err(std::sync::PoisonError::new(MountsRead { guard, _ns: ns }))
+                Err(std::sync::PoisonError::new(MountsRead {
+                    inner: MountAccess::Live { guard, _ns: ns },
+                }))
             }
         }
     }
     fn write(&self) -> std::sync::LockResult<MountsWrite<'static>> {
+        if let Some(mounts) = staged_mounts_mut() {
+            return Ok(MountsWrite {
+                inner: MountAccessMut::Staged(mounts),
+            });
+        }
         let ns = current_mount_namespace();
         match detach_write(&ns) {
-            Ok(guard) => Ok(MountsWrite { guard, _ns: ns }),
+            Ok(guard) => Ok(MountsWrite {
+                inner: MountAccessMut::Live { guard, _ns: ns },
+            }),
             Err(error) => {
                 let guard = error.into_inner();
-                Err(std::sync::PoisonError::new(MountsWrite { guard, _ns: ns }))
+                Err(std::sync::PoisonError::new(MountsWrite {
+                    inner: MountAccessMut::Live { guard, _ns: ns },
+                }))
             }
         }
     }
+}
+
+fn staged_mounts_ref() -> Option<std::cell::Ref<'static, Vec<Mount>>> {
+    STAGED_MOUNTS.with(|cell| {
+        if cell.borrow().is_none() {
+            return None;
+        }
+        let mounts = std::cell::Ref::map(cell.borrow(), |slot| slot.as_ref().unwrap());
+        // SAFETY: the thread-local lives for this thread. The `'static` borrow
+        // ends when the guard drops, before another borrow of the slot.
+        Some(unsafe { std::mem::transmute(mounts) })
+    })
+}
+
+fn staged_mounts_mut() -> Option<std::cell::RefMut<'static, Vec<Mount>>> {
+    STAGED_MOUNTS.with(|cell| {
+        if cell.borrow().is_none() {
+            return None;
+        }
+        let mounts = std::cell::RefMut::map(cell.borrow_mut(), |slot| slot.as_mut().unwrap());
+        // SAFETY: same as [`staged_mounts_ref`].
+        Some(unsafe { std::mem::transmute(mounts) })
+    })
 }
 
 fn detach_read(
@@ -2089,57 +2186,89 @@ impl Table {
         self.generation += 1;
     }
 }
-struct MountsRead<'a> {
+enum MountAccess<'a> {
     // Fields drop in declaration order. Unlock before the `Arc` can free the
     // `RwLock`.
-    guard: std::sync::RwLockReadGuard<'a, Table>,
-    _ns: Arc<MountNs>,
+    Live {
+        guard: std::sync::RwLockReadGuard<'a, Table>,
+        _ns: Arc<MountNs>,
+    },
+    Staged(std::cell::Ref<'a, Vec<Mount>>),
+}
+struct MountsRead<'a> {
+    inner: MountAccess<'a>,
 }
 impl MountsRead<'_> {
     /// Whether no later mount hides the `index`th.
     fn visible(&self, index: usize) -> bool {
-        let table = &*self.guard;
-        table.visible.get_or_init(|| {
-            table
-                .mounts
-                .iter()
-                .map(|m| !hidden(&table.mounts, m))
-                .collect()
-        })[index]
+        match &self.inner {
+            MountAccess::Live { guard, .. } => {
+                let table = &**guard;
+                table.visible.get_or_init(|| {
+                    table
+                        .mounts
+                        .iter()
+                        .map(|m| !hidden(&table.mounts, m))
+                        .collect()
+                })[index]
+            }
+            MountAccess::Staged(mounts) => !hidden(mounts, &mounts[index]),
+        }
     }
     fn generation(&self) -> u64 {
-        self.guard.generation
+        match &self.inner {
+            MountAccess::Live { guard, .. } => guard.generation,
+            // Not a published generation. A fuse refresh must not treat this
+            // unfinished vec as the table it cached.
+            MountAccess::Staged(_) => u64::MAX,
+        }
     }
 }
 impl std::ops::Deref for MountsRead<'_> {
     type Target = Vec<Mount>;
     fn deref(&self) -> &Vec<Mount> {
-        &self.guard.mounts
+        match &self.inner {
+            MountAccess::Live { guard, .. } => &guard.mounts,
+            MountAccess::Staged(mounts) => mounts,
+        }
     }
 }
+enum MountAccessMut<'a> {
+    Live {
+        guard: std::sync::RwLockWriteGuard<'a, Table>,
+        _ns: Arc<MountNs>,
+    },
+    Staged(std::cell::RefMut<'a, Vec<Mount>>),
+}
 struct MountsWrite<'a> {
-    // Fields drop in declaration order. Unlock before the `Arc` can free the
-    // `RwLock`.
-    guard: std::sync::RwLockWriteGuard<'a, Table>,
-    _ns: Arc<MountNs>,
+    inner: MountAccessMut<'a>,
 }
 impl std::ops::Deref for MountsWrite<'_> {
     type Target = Vec<Mount>;
     fn deref(&self) -> &Vec<Mount> {
-        &self.guard.mounts
+        match &self.inner {
+            MountAccessMut::Live { guard, .. } => &guard.mounts,
+            MountAccessMut::Staged(mounts) => mounts,
+        }
     }
 }
 impl std::ops::DerefMut for MountsWrite<'_> {
     fn deref_mut(&mut self) -> &mut Vec<Mount> {
-        &mut self.guard.mounts
+        match &mut self.inner {
+            MountAccessMut::Live { guard, .. } => &mut guard.mounts,
+            MountAccessMut::Staged(mounts) => mounts,
+        }
     }
 }
 impl Drop for MountsWrite<'_> {
     fn drop(&mut self) {
-        let stamp = mount_stamp(&self.guard.mounts);
-        let changed = stamp != self.guard.poll_stamp;
-        self.guard.poll_stamp = stamp;
-        self.guard.changed();
+        let MountAccessMut::Live { guard, .. } = &mut self.inner else {
+            return;
+        };
+        let stamp = mount_stamp(&guard.mounts);
+        let changed = stamp != guard.poll_stamp;
+        guard.poll_stamp = stamp;
+        guard.changed();
         if changed {
             note_mount_table();
         }

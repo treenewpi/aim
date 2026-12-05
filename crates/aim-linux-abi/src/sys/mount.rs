@@ -806,6 +806,124 @@ mod tests {
         assert_eq!(super::super::fs::close([boot as u64, 0, 0, 0, 0, 0]), 0);
     }
 
+    /// Replaying a mount namespace used to publish the path-map base and then
+    /// each event under its own lock. A lookup on another thread then saw
+    /// the original `/apex` tmpfs after the bootstrap bind was already the
+    /// visible mount, so `apex_manifest.pb` resolved there instead of the
+    /// ext4 that `mount` had just attached.
+    #[test]
+    fn apex_replay_does_not_expose_the_original_tmpfs() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let (_view, root) = vfs::test_view();
+        std::fs::create_dir_all(root.join("root/apex")).unwrap();
+        std::fs::create_dir_all(root.join("root/bootstrap-apex")).unwrap();
+        let boot = super::super::procfs::open("/proc/self/ns/mnt", 0, libc::O_RDONLY).unwrap();
+        let shared = MS_SHARED | 0x4000;
+        let slash = at("/");
+        let apex = at("/apex");
+        let bootstrap = at("/bootstrap-apex");
+        let tmpfs = at("tmpfs");
+        let mode = at("mode=0755");
+        assert_eq!(mount([0, p(&slash), 0, shared, 0, 0]), 0);
+        assert_eq!(mount([p(&tmpfs), p(&apex), p(&tmpfs), 0, p(&mode), 0]), 0);
+        let original = vfs::lookup("/apex").0;
+        assert_eq!(
+            mount([p(&tmpfs), p(&bootstrap), p(&tmpfs), 0, p(&mode), 0]),
+            0
+        );
+        assert_eq!(mount([0, p(&apex), 0, MS_PRIVATE, 0, 0]), 0);
+        assert_eq!(unshare([CLONE_NEWNS, 0, 0, 0, 0, 0]), 0);
+        let default_ns =
+            super::super::procfs::open("/proc/self/ns/mnt", 0, libc::O_RDONLY).unwrap();
+        assert_eq!(setns([boot as u64, CLONE_NEWNS, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            mount([p(&bootstrap), p(&apex), 0, MS_BIND | 0x4000, 0, 0]),
+            0
+        );
+        let bound = vfs::lookup("/apex").0;
+        assert_ne!(bound, original, "bootstrap bind did not cover /apex");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicU64::new(0));
+        let samples = Arc::new(AtomicU64::new(0));
+        let hammer = vfs::testing_watch_lookup(
+            "/apex/com.android.tzdata@360499999/apex_manifest.pb",
+            Arc::clone(&stop),
+            Arc::clone(&hits),
+            Arc::clone(&samples),
+            original.clone(),
+        );
+        struct Join {
+            stop: Arc<AtomicBool>,
+            hammer: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Join {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(hammer) = self.hammer.take() {
+                    let _ = hammer.join();
+                }
+            }
+        }
+        let _join = Join {
+            stop: Arc::clone(&stop),
+            hammer: Some(hammer),
+        };
+
+        for guest in [
+            "/apex/com.android.virt@3",
+            "/apex/com.android.tzdata@360499999",
+            "/apex/com.android.runtime@1",
+            "/apex/com.android.i18n@1",
+        ] {
+            let dir = at(guest);
+            assert_eq!(
+                fsops::mkdirat([LINUX_AT_FDCWD as u64, p(&dir), 0o755, 0, 0, 0]),
+                0,
+                "mkdir {guest}"
+            );
+            let host = vfs::runtime_dir().unwrap().join("apex-mounts-replay").join(
+                guest.trim_start_matches("/apex/").replace('/', "_"),
+            );
+            let _ = std::fs::remove_dir_all(&host);
+            let _ = std::fs::remove_file(vfs::ext4_stamp_path(&host));
+            std::fs::create_dir_all(&host).unwrap();
+            std::fs::write(host.join("apex_manifest.pb"), guest.as_bytes()).unwrap();
+            vfs::note_ext4_host(&host).unwrap();
+            vfs::add_mount(guest, host.clone(), Area::Image, "/dev/block/loopX", "ext4")
+                .unwrap_or_else(|error| panic!("add_mount {guest} errno={error}"));
+            let (found, area) = vfs::lookup(&format!("{guest}/apex_manifest.pb"));
+            assert!(
+                found.starts_with(&host),
+                "{guest} manifest host={} area={area:?} ext4={}",
+                found.display(),
+                host.display()
+            );
+            assert!(
+                !found.starts_with(&original),
+                "{guest} fell through to the original tmpfs {}",
+                found.display()
+            );
+        }
+        drop(_join);
+        assert!(
+            samples.load(Ordering::Relaxed) > 0,
+            "concurrent lookup did not run"
+        );
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            0,
+            "a lookup observed the original /apex tmpfs during replay"
+        );
+        assert_eq!(
+            super::super::fs::close([default_ns as u64, 0, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(super::super::fs::close([boot as u64, 0, 0, 0, 0, 0]), 0);
+    }
+
     /// Android 16: `/apex` is `MS_PRIVATE` in the only namespace, then
     /// `/bootstrap-apex` is bound onto `/apex` in the bootstrap namespace.
     /// A later ext4 mount under that bind is `/bootstrap-apex/...` in the
@@ -893,6 +1011,23 @@ mod tests {
         );
         super::super::loopdev::mount_ext4(&source, "/apex/com.android.runtime", true)
             .unwrap_or_else(|error| panic!("mount_ext4 errno={error}"));
+
+        let boot_manifest = "/apex/com.android.runtime/apex_manifest.pb";
+        let (boot_host, boot_area) = vfs::lookup(boot_manifest);
+        let boot_bytes = std::fs::read(&boot_host).unwrap_or_else(|error| {
+            panic!(
+                "bootstrap manifest errno={} host={} area={boot_area:?}\n{}",
+                error.raw_os_error().unwrap_or(0),
+                boot_host.display(),
+                vfs::own_mounts_text()
+            )
+        });
+        assert!(
+            boot_bytes.len() >= manifest.len() && boot_bytes[..manifest.len()] == *manifest,
+            "bootstrap manifest host={} area={boot_area:?} len={}",
+            boot_host.display(),
+            boot_bytes.len()
+        );
 
         assert_eq!(setns([default_ns as u64, CLONE_NEWNS, 0, 0, 0, 0]), 0);
         assert!(

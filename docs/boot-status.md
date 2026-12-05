@@ -736,8 +736,25 @@ window; without `CAP_SYS_RESOURCE` the window must be a multiple of
 `poll` and `epoll` accept `EPOLLPRI` and do not deliver it while no
 stall is accounted. `/proc/pressure/cpu` and `/proc/pressure/io` are
 not published. The in-kernel LMK module is not created, and a cgroup
-v1 mount is not invented. This has not been remeasured on Mac, and it
-is not a boot. `crash_dump64` `ENOENT`, missing libraries,
+v1 mount is not invented. `f1ca28caaae763b18a2f10f7af06ee7ea1774bf3`
+was remeasured on Mac (linux-run SHA256
+`2a140dd983a56f6838da29ecab57e2514e7b1c433def803cac2b95de59a5957c`,
+7544592 bytes). It is not a boot. Init ran about 2s and rebooted
+`reboot,bootloader,bootstrap-apexd-failed` (pid 7419, init-probe
+timed out). Formal apexd, logd, lmkd and `/proc/pressure/memory` were
+not reached. apexd-bootstrap mounted tzdata (`mount()=0`, loop3, ext4)
+and the next open of
+`/apex/com.android.tzdata@360499999/apex_manifest.pb` was ENOENT. The
+trace host was the original `/apex` tmpfs `tmpfs/7419.4`, area
+writable. mkdir of that mount point, before the mount, resolved to the
+bootstrap bind `tmpfs/7419.5`. virt, runtime and i18n manifest opens
+returned fds. A namespace replay replaced the live table with the
+path-map base and inserted each event under its own lock, so another
+thread's lookup observed `7419.4` after the bind was already the
+visible `/apex`. The replay now builds that table on the replaying
+thread and publishes it in one write. Other threads keep the previous
+complete table until that write. This has not been remeasured. It is
+not a boot. `crash_dump64` `ENOENT`, missing libraries,
 keystore2 and netd `SIGABRT`, and zygote `SIGKILL` stay as they were. This is not a boot. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and
 `com.android.hardware.cas.apex` alone under `vendor/apex`. No name is on
