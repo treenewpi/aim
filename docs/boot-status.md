@@ -753,9 +753,27 @@ path-map base and inserted each event under its own lock, so another
 thread's lookup observed `7419.4` after the bind was already the
 visible `/apex`. The replay now builds that table on the replaying
 thread and publishes it in one write. Other threads keep the previous
-complete table until that write. This has not been remeasured. It is
-not a boot. `crash_dump64` `ENOENT`, missing libraries,
-keystore2 and netd `SIGABRT`, and zygote `SIGKILL` stay as they were. This is not a boot. The pinned layer has 35
+complete table until that write. A 600s Mac init of
+`859182536093260bed59dc5e8c71f4d9e089e3fe` is not a boot. There is no
+`system_server` and `boot_completed` stays unset. `app_process64` was
+exec'd three times (pids 9733, 9772, and 9799). The other 114 zygote
+restarts failed and never started. The first broken pipe is
+`vendor.ril-daemon`: clone returned pid 9781, that process exited 127
+without a guest syscall, and the parent's following `write` was `EPIPE`
+(kmsg L1102138). Later zygote restarts that never started repeat that
+pipe error from L1328167. keystore2 pid 9700 took signal 6 at L207711,
+the first of these aborts. A directory it created mode 0700 then returned
+`EACCES` for names that were not in it, after those names had been
+`ENOENT`. netd pid 9731 took signal 6 at L886320, and its `onrestart`
+sent signal 9 to zygote 9733's process group (L886334, L886336). Zygote
+9772 signal 9 (L1185505) and 9799 signal 6 (L1310287) have no tombstone
+here. Clone publishes a pid only when the child can run guest
+instructions; a reserved pid that never becomes ready is reaped and the
+parent's clone fails. A name that is not in a searchable writable
+directory is `ENOENT`, including when a read-only image would answer
+`EACCES`. These contracts have not been remeasured. This is not a boot.
+`crash_dump64` `ENOENT` and missing libraries stay as they were. The five
+excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and
 `com.android.hardware.cas.apex` alone under `vendor/apex`. No name is on
 two partitions, and none of the zips is a compressed container (each has

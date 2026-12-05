@@ -2423,12 +2423,161 @@ pub(super) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::sta
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: host path and local stat buffer.
-    if unsafe { libc::lstat(r.host.as_ptr(), &mut st) } < 0 {
-        return Err(-(errno::last() as i64));
+    if unsafe { libc::lstat(r.host.as_ptr(), &mut st) } == 0 {
+        attrs::apply(attrs_host(r), || r.guest.clone(), &mut st);
+        super::evdev::stat(r, &mut st);
+        return Ok(st);
     }
-    attrs::apply(attrs_host(r), || r.guest.clone(), &mut st);
-    super::evdev::stat(r, &mut st);
-    Ok(st)
+    let error = errno::last();
+    if error != errno::EACCES && error != errno::EPERM {
+        return Err(-(error as i64));
+    }
+    // The walk already required search on the parent. A name that is not in
+    // a searchable writable directory is ENOENT. EACCES from the read-only
+    // image, or from a host that cannot search a directory the guest can,
+    // is not that answer.
+    match name_in_writable_directory(&r.guest, &super::cred::current()) {
+        Some(NameInDirectory::Found(mut st)) => {
+            if let Some(host) = writable_child_host(&r.guest) {
+                attrs::apply(attrs::Host::Path(&host), || r.guest.clone(), &mut st);
+            }
+            super::evdev::stat(r, &mut st);
+            Ok(st)
+        }
+        Some(NameInDirectory::Absent) => Err(-(ENOENT as i64)),
+        None => match reveal_name(&r.host) {
+            Ok(mut st) => {
+                attrs::apply(attrs_host(r), || r.guest.clone(), &mut st);
+                super::evdev::stat(r, &mut st);
+                Ok(st)
+            }
+            Err(errno::ENOENT) => Err(-(ENOENT as i64)),
+            Err(_) => Err(-(error as i64)),
+        },
+    }
+}
+
+enum NameInDirectory {
+    Found(libc::stat),
+    Absent,
+}
+
+fn parent_and_name(guest: &str) -> Option<(&str, &str)> {
+    let guest = guest.trim_end_matches('/');
+    let (parent, name) = guest.rsplit_once('/')?;
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    let parent = if parent.is_empty() { "/" } else { parent };
+    Some((parent, name))
+}
+
+fn writable_child_host(guest: &str) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStringExt;
+    let (parent, name) = parent_and_name(guest)?;
+    let dir = vfs::writable_directory(parent)?;
+    std::ffi::CString::new(dir.join(name).into_os_string().into_vec()).ok()
+}
+
+/// The name on the writable directory that holds its parent, when the guest
+/// can search that directory.
+fn name_in_writable_directory(
+    guest: &str,
+    id: &super::cred::Identity,
+) -> Option<NameInDirectory> {
+    let (parent, _) = parent_and_name(guest)?;
+    let dir = vfs::writable_directory(parent)?;
+    if !writable_directory_permits(&dir, parent, id) {
+        return None;
+    }
+    let host = writable_child_host(guest)?;
+    match host_lstat(&host) {
+        Ok(st) => Some(NameInDirectory::Found(st)),
+        Err(errno::ENOENT) => Some(NameInDirectory::Absent),
+        Err(errno::EACCES) | Err(errno::EPERM) => match reveal_name(&host) {
+            Ok(st) => Some(NameInDirectory::Found(st)),
+            Err(errno::ENOENT) => Some(NameInDirectory::Absent),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+fn writable_directory_permits(
+    dir: &std::path::Path,
+    guest: &str,
+    id: &super::cred::Identity,
+) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(host) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(mut st) = host_lstat(&host) else {
+        return false;
+    };
+    attrs::apply(attrs::Host::Path(&host), || guest.to_owned(), &mut st);
+    st.st_mode & libc::S_IFMT == libc::S_IFDIR && attrs::permits(&st, 1, id, attrs::FS)
+}
+
+fn host_lstat(host: &std::ffi::CStr) -> Result<libc::stat, errno::Errno> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(host.as_ptr(), &mut st) } < 0 {
+        Err(errno::last())
+    } else {
+        Ok(st)
+    }
+}
+
+/// `lstat` of `host` after owner search is restored on its parents, then
+/// put back. `/` is not changed. The guest walk has already allowed search;
+/// this only lets the host see a name its credentials cannot.
+fn reveal_name(host: &std::ffi::CStr) -> Result<libc::stat, errno::Errno> {
+    match host_lstat(host) {
+        Ok(st) => return Ok(st),
+        Err(error) if error == errno::EACCES || error == errno::EPERM => {}
+        Err(error) => return Err(error),
+    }
+    let bytes = host.to_bytes();
+    let mut widened: Vec<(std::ffi::CString, libc::mode_t)> = Vec::new();
+    let mut start = 1usize;
+    while let Some(slash) = bytes[start..].iter().position(|byte| *byte == b'/') {
+        let end = start + slash;
+        let parent = match std::ffi::CString::new(&bytes[..end]) {
+            Ok(parent) => parent,
+            Err(_) => break,
+        };
+        start = end + 1;
+        let Ok(st) = host_lstat(&parent) else {
+            break;
+        };
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            break;
+        }
+        let mode = st.st_mode & 0o7777;
+        if mode & 0o700 == 0o700 {
+            continue;
+        }
+        if unsafe { libc::chmod(parent.as_ptr(), mode | 0o700) } < 0 {
+            restore_modes(&widened);
+            return Err(errno::EACCES);
+        }
+        widened.push((parent, mode));
+    }
+    let saw = host_lstat(host);
+    if restore_modes(&widened) {
+        return Err(errno::EIO);
+    }
+    saw
+}
+
+fn restore_modes(widened: &[(std::ffi::CString, libc::mode_t)]) -> bool {
+    let mut failed = false;
+    for (path, mode) in widened.iter().rev() {
+        if unsafe { libc::chmod(path.as_ptr(), *mode) } < 0 {
+            failed = true;
+        }
+    }
+    failed
 }
 
 pub fn newfstatat(a: [u64; 6]) -> i64 {
@@ -3875,6 +4024,90 @@ mod dac_tests {
                 mode: Some(mode),
             },
         );
+    }
+
+    fn host_mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// A missing name in a directory the caller can search is ENOENT.
+    /// The host's EACCES, and a read-only image that cannot be searched,
+    /// do not replace that.
+    #[test]
+    fn a_missing_name_in_a_searchable_writable_directory_is_enoent() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, view) = vfs::test_view();
+        let guest = "/data/contract-writable-name";
+        let (dir, _) = vfs::lookup(guest);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        record(guest, 1017, 1017, 0o700);
+        let image = view.join("root/data/contract-writable-name");
+        let _ = fs::remove_dir_all(&image);
+        fs::create_dir_all(&image).unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let owner = identity(1017, 1017);
+        let missing = format!("{guest}/absent");
+        let stat = stat_at_as(vfs::LINUX_AT_FDCWD, missing.as_bytes(), 0, &owner);
+        assert_eq!(host_mode(&dir), 0o000);
+        assert_eq!(stat, Err(-(ENOENT as i64)));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("present"), b"x").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let present = format!("{guest}/present");
+        let stat = stat_at_as(vfs::LINUX_AT_FDCWD, present.as_bytes(), 0, &owner);
+        assert_eq!(host_mode(&dir), 0o000);
+        assert!(stat.is_ok(), "existing name: {stat:?}");
+        let foreign = identity(2020, 2020);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let denied = stat_at_as(vfs::LINUX_AT_FDCWD, missing.as_bytes(), 0, &foreign);
+        assert_eq!(denied, Err(-(errno::EACCES as i64)));
+        let _ = fs::set_permissions(&image, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+
+    /// An image mounted over a writable directory must not answer EACCES
+    /// for a name the writable directory does not have.
+    #[test]
+    fn an_image_does_not_hide_a_missing_name_in_a_writable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, view) = vfs::test_view();
+        let guest = "/data/contract-image-name";
+        let (dir, _) = vfs::lookup(guest);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        record(guest, 1017, 1017, 0o700);
+        let image = view.join("contract-image-host");
+        let _ = fs::remove_dir_all(&image);
+        fs::create_dir_all(&image).unwrap();
+        vfs::add_mount(
+            guest,
+            image.clone(),
+            vfs::Area::Image,
+            "contract-image",
+            "erofs",
+        )
+        .unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o000)).unwrap();
+        struct Unmount(&'static str);
+        impl Drop for Unmount {
+            fn drop(&mut self) {
+                let _ = vfs::remove_mount(self.0);
+            }
+        }
+        let _unmount = Unmount(guest);
+        let owner = identity(1017, 1017);
+        let missing = format!("{guest}/absent");
+        let stat = stat_at_as(
+            vfs::LINUX_AT_FDCWD,
+            missing.as_bytes(),
+            AT_SYMLINK_NOFOLLOW,
+            &owner,
+        );
+        assert_eq!(stat, Err(-(ENOENT as i64)));
+        let _ = fs::set_permissions(&image, fs::Permissions::from_mode(0o700));
     }
     fn open(guest: &str, flags: u64, mode: u64, id: &Identity) -> i64 {
         let path = CString::new(guest).unwrap();

@@ -853,32 +853,65 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
         // SAFETY: dropping our receive right.
         unsafe { mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1) };
         handover_done();
-        ready.complete();
+        ready.fail(errno::EAGAIN);
     }
-    // The spawned host process is not a Linux child until its copied task
-    // state is restored. Do not publish the fork result before that boundary.
-    ready.wait();
-    Ok(pid)
+    // The spawned host process is a Linux child only after it has the copied
+    // address space and fd table and can run guest instructions. A reserved
+    // pid that never reaches that point is reaped, and clone fails.
+    commit_clone(pid, &ready)
+}
+
+/// Publish `pid` only when `ready` says the child can run. Otherwise kill
+/// and reap it and return the readiness error. The parent never observes a
+/// pid whose process has already exited.
+fn commit_clone(pid: i32, ready: &HandoverReady) -> Result<i32, i64> {
+    match ready.wait() {
+        Ok(()) => Ok(pid),
+        Err(error) => {
+            roll_back_reserved_child(pid);
+            Err(-(error as i64))
+        }
+    }
+}
+
+fn roll_back_reserved_child(pid: i32) {
+    let process = aim_storage::process_namespace::ProcessIdentity::running(pid).ok();
+    let table = crate::sys::cred::by_pid_dir().cloned();
+    // SAFETY: the pid was reserved by this process's posix_spawn.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        let mut status = 0;
+        while libc::waitpid(pid, &mut status, 0) < 0 && errno::last() == errno::EINTR {}
+    }
+    if let (Some(table), Some(process)) = (table, process) {
+        let _ = aim_storage::process_namespace::retire_mount_namespace(&table, process);
+    }
+    crate::sys::cred::forget(pid);
 }
 
 #[derive(Default)]
 struct HandoverReady {
-    complete: Mutex<bool>,
+    outcome: Mutex<Option<Result<(), errno::Errno>>>,
     changed: Condvar,
 }
 impl HandoverReady {
     fn complete(&self) {
-        *lock(&self.complete) = true;
+        *lock(&self.outcome) = Some(Ok(()));
         self.changed.notify_all();
     }
-    fn wait(&self) {
-        let mut done = lock(&self.complete);
-        while !*done {
-            done = self
+    fn fail(&self, error: errno::Errno) {
+        *lock(&self.outcome) = Some(Err(error));
+        self.changed.notify_all();
+    }
+    fn wait(&self) -> Result<(), errno::Errno> {
+        let mut outcome = lock(&self.outcome);
+        while outcome.is_none() {
+            outcome = self
                 .changed
-                .wait(done)
+                .wait(outcome)
                 .unwrap_or_else(|error| error.into_inner());
         }
+        outcome.unwrap_or(Err(errno::ECHILD))
     }
 }
 
@@ -1321,6 +1354,7 @@ fn serve(
     mut fork_lease: Option<aim_storage::verity_control::ForkLease>,
     ready: std::sync::Arc<HandoverReady>,
 ) {
+    let mut acknowledged = false;
     let mut hello: Received<Header> = Received {
         msg: Header::default(),
         trailer: [0; 128],
@@ -1436,6 +1470,8 @@ fn serve(
                 };
                 if sent != 0 {
                     crate::diag!("[linux-abi] fork ready acknowledgement: kr {sent:#x}");
+                } else if error == 0 {
+                    acknowledged = true;
                 }
             }
         } else {
@@ -1452,7 +1488,11 @@ fn serve(
     // SAFETY: dropping our receive right; the child's send right dies.
     unsafe { mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1) };
     handover_done();
-    ready.complete();
+    if acknowledged {
+        ready.complete();
+    } else {
+        ready.fail(errno::ECHILD);
+    }
 }
 
 // ---- the child ----------------------------------------------------------------------
@@ -1905,7 +1945,7 @@ mod tests {
         let (returned, returned_rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             entered.send(()).unwrap();
-            waiter.wait();
+            waiter.wait().unwrap();
             returned.send(()).unwrap();
         });
         entered_rx.recv().unwrap();
@@ -1916,6 +1956,79 @@ mod tests {
         ready.complete();
         returned_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn fork_result_is_not_success_when_the_child_never_readies() {
+        let ready = std::sync::Arc::new(HandoverReady::default());
+        let waiter = ready.clone();
+        let thread = std::thread::spawn(move || waiter.wait());
+        ready.fail(errno::ECHILD);
+        assert_eq!(thread.join().unwrap(), Err(errno::ECHILD));
+    }
+
+    fn spawn_shell(script: &str) -> i32 {
+        let mut pid = 0;
+        let script = std::ffi::CString::new(script).unwrap();
+        let arg0 = c"sh";
+        let arg1 = c"-c";
+        let mut argv = [
+            arg0.as_ptr(),
+            arg1.as_ptr(),
+            script.as_ptr(),
+            std::ptr::null(),
+        ];
+        let rc = unsafe {
+            libc::posix_spawn(
+                &mut pid,
+                c"/bin/sh".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                argv.as_ptr() as *const *mut libc::c_char,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "posix_spawn");
+        pid
+    }
+
+    /// A pid reserved for clone is not a child until it is ready to run
+    /// guest instructions. Readiness failing reaps that pid.
+    #[test]
+    fn a_reserved_pid_that_never_becomes_ready_is_not_a_clone() {
+        let pid = spawn_shell("exit 127");
+        let ready = HandoverReady::default();
+        ready.fail(errno::ECHILD);
+        assert_eq!(commit_clone(pid, &ready), Err(-(errno::ECHILD as i64)));
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(errno::last(), errno::ECHILD);
+    }
+
+    /// Readiness publishes the pid, and the child is still running.
+    #[test]
+    fn a_ready_child_is_the_clone_and_stays_alive() {
+        let pid = spawn_shell("sleep 30");
+        struct Reap(i32);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    let mut status = 0;
+                    while libc::waitpid(self.0, &mut status, 0) < 0 && errno::last() == errno::EINTR
+                    {
+                    }
+                }
+            }
+        }
+        let reap = Reap(pid);
+        let ready = HandoverReady::default();
+        ready.complete();
+        assert_eq!(commit_clone(reap.0, &ready), Ok(reap.0));
+        assert_eq!(unsafe { libc::kill(reap.0, 0) }, 0);
     }
 
     #[test]

@@ -3584,6 +3584,36 @@ pub fn lookup(guest: &str) -> (PathBuf, Area) {
     (v.root.join(guest.trim_start_matches('/')), Area::Image)
 }
 
+/// Directory on a writable mount that holds `guest`, even when [`lookup`]
+/// chose a read-only image for the same path. The directory is the one a
+/// guest create landed in. A missing name there is that directory's answer.
+pub(crate) fn writable_directory(guest: &str) -> Option<PathBuf> {
+    let v = VFS.get()?;
+    let mounts = v.mounts.read().unwrap();
+    let mut best: Option<(usize, PathBuf)> = None;
+    for mount in mounts.iter() {
+        if mount.area != Area::Writable {
+            continue;
+        }
+        let Some(rest) = below(&mount.guest, guest) else {
+            continue;
+        };
+        let host = if rest.is_empty() {
+            mount.host.clone()
+        } else {
+            mount.host.join(rest)
+        };
+        if !host.is_dir() {
+            continue;
+        }
+        let len = mount.guest.len();
+        if best.as_ref().is_none_or(|(have, _)| len > *have) {
+            best = Some((len, host));
+        }
+    }
+    best.map(|(_, host)| host)
+}
+
 /// The path fs-attrs knows a normalized guest path by, so that a file has
 /// one owner and mode through whichever mount it is reached (a bind shows
 /// its source's): its path through the path map entry with the shortest

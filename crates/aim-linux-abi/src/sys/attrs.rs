@@ -1171,15 +1171,49 @@ fn search_with(
     if vfs::fuse_route(guest).is_some_and(|route| !route.default_permissions) {
         return Ok(());
     }
-    let stat = stat()?;
+    let stat = match stat() {
+        Ok(stat) => stat,
+        Err(error)
+            if (error == crate::errno::EACCES || error == crate::errno::EPERM)
+                && writable_directory_permits(guest, id, kind) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(crate::errno::ENOTDIR);
     }
-    if permits(&stat, 1, id, kind) {
+    if permits(&stat, 1, id, kind)
+        || (vfs::lookup(guest).1 == vfs::Area::Image
+            && writable_directory_permits(guest, id, kind))
+    {
         Ok(())
     } else {
         Err(crate::errno::EACCES)
     }
+}
+
+/// Search permission on the writable directory at `guest`, when one exists
+/// beside the host [`vfs::lookup`] chose.
+fn writable_directory_permits(
+    guest: &str,
+    id: &super::cred::Identity,
+    kind: usize,
+) -> bool {
+    let Some(dir) = vfs::writable_directory(guest) else {
+        return false;
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(host) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(host.as_ptr(), &mut stat) } < 0 {
+        return false;
+    }
+    apply(Host::Path(&host), || guest.to_owned(), &mut stat);
+    stat.st_mode & libc::S_IFMT == libc::S_IFDIR && permits(&stat, 1, id, kind)
 }
 
 #[cfg(test)]
