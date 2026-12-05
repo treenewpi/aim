@@ -215,7 +215,7 @@ impl Service {
         let thread = std::thread::Builder::new()
             .name("socket-scm-listener".into())
             .spawn(move || {
-                while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                'listen: while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                     let mut poll = libc::pollfd {
                         fd: listener.as_raw_fd(),
                         events: libc::POLLIN,
@@ -224,95 +224,99 @@ impl Service {
                     if unsafe { libc::poll(&mut poll, 1, -1) } <= 0 {
                         continue;
                     }
-                    let (server, _) = match listener.accept() {
-                        Ok(value) => value,
-                        Err(_) => continue,
-                    };
-                    if worker_stop.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let retained = match server.try_clone() {
-                        Ok(stream) => stream,
-                        Err(_) => continue,
-                    };
-                    worker_streams.lock().unwrap().push(retained);
-                    if let Ok(handle) = std::thread::Builder::new()
-                        .name("socket-scm-control".into())
-                        .spawn(move || {
-                            let _queue_root =
-                                match aim_storage::socket_queue_root::SocketQueueRoot::new(
-                                    server.as_fd(),
-                                ) {
-                                    Ok(root) => root,
-                                    Err(_) => return,
-                                };
-                            let mut peer_uid = 0;
-                            let mut peer_gid = 0;
-                            if unsafe {
-                                aim_storage::host::getpeereid(server.as_raw_fd(), &mut peer_uid, &mut peer_gid)
-                            } < 0
-                                || peer_uid != uid
-                            {
-                                return;
-                            }
-                            // An unconsumed EAGAIN after readiness is XNU's DONTWAIT receive-lock
-                            // contention (soreceive's sblock), not a failed hello.
-                            loop {
-                                if wait_frame(server.as_raw_fd(), 16, 1000).is_err() {
+                    // Drain every connection already queued. Leaving them
+                    // there resets the next fork child's carrier connect.
+                    loop {
+                        let (server, _) = match listener.accept() {
+                            Ok(value) => value,
+                            Err(_) => break,
+                        };
+                        if worker_stop.load(std::sync::atomic::Ordering::Acquire) {
+                            break 'listen;
+                        }
+                        let retained = match server.try_clone() {
+                            Ok(stream) => stream,
+                            Err(_) => continue,
+                        };
+                        worker_streams.lock().unwrap().push(retained);
+                        if let Ok(handle) = std::thread::Builder::new()
+                            .name("socket-scm-control".into())
+                            .spawn(move || {
+                                let _queue_root =
+                                    match aim_storage::socket_queue_root::SocketQueueRoot::new(
+                                        server.as_fd(),
+                                    ) {
+                                        Ok(root) => root,
+                                        Err(_) => return,
+                                    };
+                                let mut peer_uid = 0;
+                                let mut peer_gid = 0;
+                                if unsafe {
+                                    aim_storage::host::getpeereid(server.as_raw_fd(), &mut peer_uid, &mut peer_gid)
+                                } < 0
+                                    || peer_uid != uid
+                                {
                                     return;
                                 }
-                                let mut hello = [0; 16];
-                                match crate::proxy_file::receive_flags_phase(
-                                    server.as_raw_fd(),
-                                    &mut hello,
-                                    libc::MSG_DONTWAIT,
-                                ) {
-                                    Ok((count, descriptor)) => {
-                                        if count != 16 || descriptor.is_some() || hello != nonce {
-                                            return;
+                                // An unconsumed EAGAIN after readiness is XNU's DONTWAIT receive-lock
+                                // contention (soreceive's sblock), not a failed hello.
+                                loop {
+                                    if wait_frame(server.as_raw_fd(), 16, 1000).is_err() {
+                                        return;
+                                    }
+                                    let mut hello = [0; 16];
+                                    match crate::proxy_file::receive_flags_phase(
+                                        server.as_raw_fd(),
+                                        &mut hello,
+                                        libc::MSG_DONTWAIT,
+                                    ) {
+                                        Ok((count, descriptor)) => {
+                                            if count != 16 || descriptor.is_some() || hello != nonce {
+                                                return;
+                                            }
+                                            break;
                                         }
-                                        break;
+                                        Err(failure)
+                                            if !failure.consumed
+                                                && matches!(
+                                                    failure.error.kind(),
+                                                    io::ErrorKind::WouldBlock
+                                                        | io::ErrorKind::Interrupted
+                                                ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => return,
                                     }
-                                    Err(failure)
-                                        if !failure.consumed
-                                            && matches!(
-                                                failure.error.kind(),
-                                                io::ErrorKind::WouldBlock
-                                                    | io::ErrorKind::Interrupted
-                                            ) =>
-                                    {
-                                        continue;
-                                    }
-                                    Err(_) => return,
                                 }
-                            }
-                            let ready = [0x52u8];
-                            if unsafe {
-                                libc::send(server.as_raw_fd(), ready.as_ptr().cast(), 1, 0)
-                            } != 1
-                            {
-                                return;
-                            }
-                            let timeout = libc::timeval {
-                                tv_sec: 1,
-                                tv_usec: 0,
-                            };
-                            if unsafe {
-                                libc::setsockopt(
-                                    server.as_raw_fd(),
-                                    libc::SOL_SOCKET,
-                                    libc::SO_SNDTIMEO,
-                                    (&timeout as *const libc::timeval).cast(),
-                                    std::mem::size_of_val(&timeout) as u32,
-                                )
-                            } < 0
-                            {
-                                return;
-                            }
-                            serve_channel(server, _queue_root);
-                        })
-                    {
-                        worker_handles.lock().unwrap().push(handle);
+                                let ready = [0x52u8];
+                                if unsafe {
+                                    libc::send(server.as_raw_fd(), ready.as_ptr().cast(), 1, 0)
+                                } != 1
+                                {
+                                    return;
+                                }
+                                let timeout = libc::timeval {
+                                    tv_sec: 1,
+                                    tv_usec: 0,
+                                };
+                                if unsafe {
+                                    libc::setsockopt(
+                                        server.as_raw_fd(),
+                                        libc::SOL_SOCKET,
+                                        libc::SO_SNDTIMEO,
+                                        (&timeout as *const libc::timeval).cast(),
+                                        std::mem::size_of_val(&timeout) as u32,
+                                    )
+                                } < 0
+                                {
+                                    return;
+                                }
+                                serve_channel(server, _queue_root);
+                            })
+                        {
+                            worker_handles.lock().unwrap().push(handle);
+                        }
                     }
                 }
             })?;
@@ -574,13 +578,34 @@ fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root:
         eprintln!("socket token terminal retirement: {failure}");
     }
 }
+/// What a readable socket means for a frame of `length` bytes.
+/// A short count while the peer is still open is not EOF: XNU reports the
+/// socket readable before `SO_RCVLOWAT` is honored, and the carrier hello
+/// is that frame. Dropping it resets the fork child's connect.
+#[derive(Debug, PartialEq, Eq)]
+enum FrameProgress {
+    Ready,
+    Reset,
+    Partial,
+}
+fn frame_progress(available: i32, length: usize, hangup: bool) -> FrameProgress {
+    if available >= length as i32 {
+        FrameProgress::Ready
+    } else if available <= 0 || hangup {
+        FrameProgress::Reset
+    } else {
+        FrameProgress::Partial
+    }
+}
+
 /// Until `length` bytes are queued on stream socket `fd`. The receive low
 /// water mark makes poll report it readable only then, or at EOF or an
-/// error, so a partial frame blocks instead of spinning; readable with
-/// fewer bytes is the peer's EOF.
+/// error, so a partial frame blocks instead of spinning. A wake with a
+/// short count and no hangup is the same partial frame, not the peer's EOF.
 fn wait_frame(fd: i32, length: usize, timeout_ms: i32) -> io::Result<()> {
     let watermark = Watermark::set(fd, length)?;
     let start = std::time::Instant::now();
+    let mut held: Option<i32> = None;
     let result = loop {
         let remaining = timeout_ms as i64 - start.elapsed().as_millis() as i64;
         if remaining <= 0 {
@@ -609,10 +634,18 @@ fn wait_frame(fd: i32, length: usize, timeout_ms: i32) -> io::Result<()> {
         if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) } < 0 {
             break Err(io::Error::last_os_error());
         }
-        if available >= length as i32 {
-            break Ok(());
+        let hangup = descriptor.revents & (libc::POLLERR | libc::POLLHUP) != 0;
+        match frame_progress(available, length, hangup) {
+            FrameProgress::Ready => break Ok(()),
+            FrameProgress::Reset => break Err(error(libc::ECONNRESET)),
+            FrameProgress::Partial => {
+                // poll does not block while the short frame stays queued.
+                if held == Some(available) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                held = Some(available);
+            }
         }
-        break Err(error(libc::ECONNRESET));
     };
     drop(watermark);
     result
@@ -870,6 +903,39 @@ pub(crate) mod tests {
         };
         assert_eq!(lowat, 3);
         drop(writer.join().unwrap());
+    }
+
+    /// A carrier hello that arrives a byte at a time still completes.
+    /// Peer close, or a short frame with hangup, is ECONNRESET.
+    #[test]
+    fn a_short_carrier_hello_is_not_a_reset() {
+        assert_eq!(frame_progress(1, 16, false), FrameProgress::Partial);
+        assert_eq!(frame_progress(15, 16, false), FrameProgress::Partial);
+        assert_eq!(frame_progress(16, 16, false), FrameProgress::Ready);
+        assert_eq!(frame_progress(0, 16, false), FrameProgress::Reset);
+        assert_eq!(frame_progress(8, 16, true), FrameProgress::Reset);
+
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let writer = std::thread::spawn(move || {
+            for byte in [0u8; 16] {
+                theirs.write_all(&[byte]).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            theirs
+        });
+        wait_frame(ours.as_raw_fd(), 16, 2000).unwrap();
+        drop(writer.join().unwrap());
+
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        assert_eq!(
+            wait_frame(ours.as_raw_fd(), 16, 1000)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ECONNRESET)
+        );
     }
     pub(crate) fn receive_ready(channel: i32) -> io::Result<Reply> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);

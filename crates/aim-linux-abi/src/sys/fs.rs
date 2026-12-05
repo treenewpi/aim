@@ -2554,7 +2554,8 @@ fn reveal_name(host: &std::ffi::CStr) -> Result<libc::stat, errno::Errno> {
             break;
         }
         let mode = st.st_mode & 0o7777;
-        if mode & 0o700 == 0o700 {
+        // Owner bits set is not "this process can search".
+        if unsafe { libc::access(parent.as_ptr(), libc::X_OK) } == 0 {
             continue;
         }
         if unsafe { libc::chmod(parent.as_ptr(), mode | 0o700) } < 0 {
@@ -4108,6 +4109,117 @@ mod dac_tests {
         );
         assert_eq!(stat, Err(-(ENOENT as i64)));
         let _ = fs::set_permissions(&image, fs::Permissions::from_mode(0o700));
+    }
+
+    /// Create a name, remove it, then stat. ENOENT, including when lookup
+    /// of the directory is the image and that host answers EACCES.
+    #[test]
+    fn a_removed_name_is_enoent_when_lookup_chose_the_image() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, view) = vfs::test_view();
+        let owner = identity(1017, 1017);
+        // The prepared tree itself: lookup is the image, and the guest
+        // record is the directory's mode. After the name is removed the
+        // host directory is mode 000, so its lstat of the name is EACCES.
+        let guest = "/contract-removed-name";
+        let (dir, area) = vfs::lookup(guest);
+        assert_eq!(area, vfs::Area::Image);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        record(guest, 1017, 1017, 0o700);
+        let journal = dir.join("journal");
+        fs::write(&journal, b"x").unwrap();
+        fs::remove_file(&journal).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = Restore(dir.clone());
+        let (parent, parent_area) = vfs::lookup(guest);
+        assert_eq!(parent_area, vfs::Area::Image);
+        assert_eq!(parent, dir);
+        let host = CString::new(journal.as_os_str().as_bytes()).unwrap();
+        let mut raw: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::lstat(host.as_ptr(), &mut raw) }, -1);
+        assert_eq!(errno::last(), errno::EACCES);
+        let missing = format!("{guest}/journal");
+        let stat = stat_at_as(
+            vfs::LINUX_AT_FDCWD,
+            missing.as_bytes(),
+            AT_SYMLINK_NOFOLLOW,
+            &owner,
+        );
+        assert_eq!(stat, Err(-(ENOENT as i64)), "{stat:?}");
+        // A caller the record does not allow to search still hears EACCES.
+        let foreign = identity(2020, 2020);
+        let denied = stat_at_as(
+            vfs::LINUX_AT_FDCWD,
+            missing.as_bytes(),
+            AT_SYMLINK_NOFOLLOW,
+            &foreign,
+        );
+        assert_eq!(denied, Err(-(errno::EACCES as i64)));
+
+        // The same contract where a writable directory and an image host
+        // are different trees: create and unlink on the writable one, then
+        // lookup of the parent is the image and that host is EACCES.
+        let covered = "/data/contract-removed-name";
+        let (writable, writable_area) = vfs::lookup(covered);
+        assert_eq!(writable_area, vfs::Area::Writable);
+        let _ = fs::remove_dir_all(&writable);
+        fs::create_dir_all(&writable).unwrap();
+        record(covered, 1017, 1017, 0o700);
+        super::super::cred::init(owner.clone(), None);
+        let created = format!("{covered}/journal");
+        closed(open(&created, 2 | O_CREAT, 0o600, &owner));
+        let path = CString::new(created.clone()).unwrap();
+        assert_eq!(
+            super::super::fsops::unlinkat([
+                vfs::LINUX_AT_FDCWD as u64,
+                path.as_ptr() as u64,
+                0,
+                0,
+                0,
+                0,
+            ]),
+            0
+        );
+        let image = view.join("contract-removed-image");
+        let _ = fs::remove_dir_all(&image);
+        fs::create_dir_all(&image).unwrap();
+        vfs::add_mount(
+            covered,
+            image.clone(),
+            vfs::Area::Image,
+            "contract-removed",
+            "erofs",
+        )
+        .unwrap();
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o000)).unwrap();
+        struct Unmount(&'static str, std::path::PathBuf);
+        impl Drop for Unmount {
+            fn drop(&mut self) {
+                let _ = vfs::remove_mount(self.0);
+                let _ = fs::set_permissions(&self.1, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _unmount = Unmount(covered, image.clone());
+        let (looked, looked_area) = vfs::lookup(covered);
+        assert_eq!(looked_area, vfs::Area::Image);
+        let image_name = image.join("journal");
+        let image_host = CString::new(image_name.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::lstat(image_host.as_ptr(), &mut raw) }, -1);
+        assert_eq!(errno::last(), errno::EACCES);
+        let stat = stat_at_as(
+            vfs::LINUX_AT_FDCWD,
+            created.as_bytes(),
+            AT_SYMLINK_NOFOLLOW,
+            &owner,
+        );
+        assert_eq!(stat, Err(-(ENOENT as i64)), "{stat:?}");
     }
     fn open(guest: &str, flags: u64, mode: u64, id: &Identity) -> i64 {
         let path = CString::new(guest).unwrap();

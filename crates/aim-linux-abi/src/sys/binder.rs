@@ -71,8 +71,12 @@ pub fn init(name: &str) -> Result<(), String> {
         Client::connect(name).ok_or_else(|| format!("binder host '{name}' is not running"))?;
     *CLIENT.lock().unwrap() = Some(client);
     super::net::reset_socket_scm();
-    super::net::init_socket_carriers()
-        .map_err(|error| format!("socket carrier initialization: errno {error}"))?;
+    super::net::init_socket_carriers().map_err(|error| {
+        format!(
+            "socket carrier initialization: errno {error} ({})",
+            super::names::errno_name(error)
+        )
+    })?;
     let _ = NAME.set(name.to_string());
     super::fdtab::refresh_capabilities()
         .map_err(|e| format!("binder capability registry: errno {e}"))?;

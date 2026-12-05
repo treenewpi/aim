@@ -157,9 +157,35 @@ struct Reply {
     receipt: Option<aim_storage::socket_inode::Receipt>,
     class: u32,
 }
+/// Linux `ECONNRESET` or `ECONNREFUSED` from the carrier handshake.
+/// Darwin's raw `ECONNRESET` is 54; the value here has been through
+/// [`errno::from_darwin`] and is the Linux number (104).
+fn carrier_reset(error: Errno) -> bool {
+    error == errno::from_darwin(libc::ECONNRESET) || error == errno::from_darwin(libc::ECONNREFUSED)
+}
+
+/// `attempt` until it succeeds. A reset while the listener is still
+/// accepting is retried on a new socket. A reset that persists is that
+/// errno, not a successful carrier and not a different error.
+fn retry_carrier_reset(mut attempt: impl FnMut() -> Result<(), Errno>) -> Result<(), Errno> {
+    const ATTEMPTS: u32 = 8;
+    let mut last = errno::from_darwin(libc::ECONNRESET);
+    for attempt_index in 0..ATTEMPTS {
+        match attempt() {
+            Ok(()) => return Ok(()),
+            Err(error) if carrier_reset(error) && attempt_index + 1 < ATTEMPTS => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
 fn initialize(state: &mut Channel) -> Result<(), Errno> {
-    if state.endpoint.is_none() {
-        let endpoint = binder::socket_scm_endpoint()?;
+    if state.endpoint.is_some() {
+        return Ok(());
+    }
+    let endpoint = binder::socket_scm_endpoint()?;
+    retry_carrier_reset(|| {
         let descriptor = PrivateFd::allocate(|| {
             let descriptor = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
             if descriptor < 0 {
@@ -183,8 +209,8 @@ fn initialize(state: &mut Channel) -> Result<(), Errno> {
             },
         )?;
         state.endpoint = Some(descriptor);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 pub(crate) fn init() -> Result<(), Errno> {
     initialize(&mut CHANNEL.lock().unwrap())
@@ -351,6 +377,38 @@ pub(super) fn adopt(fd: i32) -> Result<(), Errno> {
 mod tests {
     use super::super::*;
     use super::*;
+
+    /// A reset while the carrier listener still accepts is retried.
+    /// A reset that persists stays Linux ECONNRESET (104 after
+    /// `from_darwin`), and any other errno is returned as itself.
+    #[test]
+    fn a_carrier_reset_is_retried_and_a_final_reset_stays_econnreset() {
+        let reset = errno::from_darwin(libc::ECONNRESET);
+        assert_eq!(reset, 104);
+        let mut tries = 0;
+        retry_carrier_reset(|| {
+            tries += 1;
+            if tries < 3 { Err(reset) } else { Ok(()) }
+        })
+        .unwrap();
+        assert_eq!(tries, 3);
+        tries = 0;
+        let persistent = retry_carrier_reset(|| {
+            tries += 1;
+            Err(reset)
+        })
+        .unwrap_err();
+        assert_eq!(tries, 8);
+        assert_eq!(persistent, reset);
+        tries = 0;
+        let other = retry_carrier_reset(|| {
+            tries += 1;
+            Err(errno::EPERM)
+        })
+        .unwrap_err();
+        assert_eq!(tries, 1);
+        assert_eq!(other, errno::EPERM);
+    }
 
     #[test]
     fn socket_scm_actual_receipt_preserves_owner_flags_payload_and_final_close() {

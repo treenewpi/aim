@@ -493,12 +493,10 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     {
         return (k.guest, k.original);
     }
-    // The image's volume is read-only: no guest attribute to read there.
-    let guest = if vfs::on_read_only_root(st.st_dev) {
-        None
-    } else {
-        guest_attr(host)
-    };
+    // A read-only image volume usually has no guest attribute. One that
+    // does was recorded because the guest created the inode on a tree
+    // lookup still calls the image; it is the guest's mode.
+    let guest = guest_attr(host);
     let original = if guest.is_none() {
         original(host)
     } else {
@@ -555,10 +553,15 @@ fn lookup_stat(host: Host, guest: impl FnOnce() -> String, st: &libc::stat) -> A
     } else {
         None
     };
-    // chown and chmod answer EROFS on the image before recording anything,
-    // so its files have their original attributes and no table entry.
+    // The image volume's fs_config is the base. A guest record still wins:
+    // the name was created on a tree lookup calls the image, and that
+    // record is the mode the guest sees after the directory's ctime moves.
     if vfs::on_read_only_root(st.st_dev) {
-        return base.unwrap_or_default();
+        let recorded = table_lookup(&guest_path);
+        if recorded.complete() {
+            return recorded;
+        }
+        return recorded.over(base.unwrap_or_default());
     }
     let a = table_lookup(&guest_path);
     if a.complete() {
@@ -1084,6 +1087,35 @@ pub fn permits(st: &libc::stat, want: u32, id: &super::cred::Identity, kind: usi
     capabilities & (1 << 2) != 0 && want & 2 == 0 && (want & 1 == 0 || directory)
 }
 
+/// Owner read on `host` for one attribute read, then the mode it had.
+/// Nothing is done for `/` or when the process cannot change the mode.
+struct RestoredMode {
+    host: std::ffi::CString,
+    mode: libc::mode_t,
+}
+impl Drop for RestoredMode {
+    fn drop(&mut self) {
+        unsafe {
+            libc::chmod(self.host.as_ptr(), self.mode);
+        }
+    }
+}
+fn reveal_owner_read(host: &CStr) -> Option<RestoredMode> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(host.as_ptr(), &mut st) } < 0 || vfs::is_image_root_inode(&st) {
+        return None;
+    }
+    let mode = st.st_mode & 0o7777;
+    if mode & 0o400 != 0 {
+        return None;
+    }
+    let owned = std::ffi::CString::new(host.to_bytes()).ok()?;
+    if unsafe { libc::chmod(owned.as_ptr(), mode | 0o700) } < 0 {
+        return None;
+    }
+    Some(RestoredMode { host: owned, mode })
+}
+
 /// A resolved prefix has no remaining symlinks. Do not recurse through stat_at.
 pub(super) fn path_stat(guest: &str) -> Result<libc::stat, crate::errno::Errno> {
     path_stat_known(guest, None)
@@ -1126,12 +1158,25 @@ fn path_stat_known(
         }
         return Err(error);
     }
-    let host = if area == vfs::Area::Image {
-        Host::Image(&host)
+    // Lookup labels the prepared tree's `/data` as the image when no mount
+    // covers it. The guest record on that inode is the mode, not fs_config.
+    // A directory the host cannot read (mode 000) still holds the record;
+    // owner read is restored for the attribute read and put back. `/` is
+    // not changed.
+    let _readable = if area == vfs::Area::Image {
+        reveal_owner_read(&host)
     } else {
-        Host::Path(&host)
+        None
     };
-    apply(host, || guest.to_owned(), &mut stat);
+    let recorded = area != vfs::Area::Image
+        || guest_attr(Host::Path(&host)).is_some()
+        || table_lookup(guest) != Attr::default();
+    let kind = if recorded {
+        Host::Path(&host)
+    } else {
+        Host::Image(&host)
+    };
+    apply(kind, || guest.to_owned(), &mut stat);
     Ok(stat)
 }
 

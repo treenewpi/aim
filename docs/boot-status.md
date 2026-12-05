@@ -757,21 +757,49 @@ complete table until that write. A 600s Mac init of
 `859182536093260bed59dc5e8c71f4d9e089e3fe` is not a boot. There is no
 `system_server` and `boot_completed` stays unset. `app_process64` was
 exec'd three times (pids 9733, 9772, and 9799). The other 114 zygote
-restarts failed and never started. The first broken pipe is
+restarts failed and never started. On that run the first broken pipe was
 `vendor.ril-daemon`: clone returned pid 9781, that process exited 127
 without a guest syscall, and the parent's following `write` was `EPIPE`
-(kmsg L1102138). Later zygote restarts that never started repeat that
+(kmsg L1102138). Later zygote restarts that never started repeated that
 pipe error from L1328167. keystore2 pid 9700 took signal 6 at L207711,
 the first of these aborts. A directory it created mode 0700 then returned
 `EACCES` for names that were not in it, after those names had been
 `ENOENT`. netd pid 9731 took signal 6 at L886320, and its `onrestart`
 sent signal 9 to zygote 9733's process group (L886334, L886336). Zygote
 9772 signal 9 (L1185505) and 9799 signal 6 (L1310287) have no tombstone
-here. Clone publishes a pid only when the child can run guest
-instructions; a reserved pid that never becomes ready is reaped and the
-parent's clone fails. A name that is not in a searchable writable
-directory is `ENOENT`, including when a read-only image would answer
-`EACCES`. These contracts have not been remeasured. This is not a boot.
+here.
+`6bebd194a7973e1ef36614e10c71d08d1a43badc` was remeasured on Mac. It is
+not a boot. The archive is `/workspace/logs-boot-6bebd194.tar.gz`
+SHA256 `112f03a81dccddbc9c49999a97a6dcf69883040d152bf76195720f216302aee1`.
+The guest stderr extract is SHA256
+`79720def2d7707bf12f4eeee1c8a155ccb5d302a0a39d90d5f50dbb1dcef03b0`
+(1,467,995 lines). The parent-visible clone contract held: Broken pipe
+is 0, status 127 is 0, and a reserved pid that never becomes ready is
+not published. That is not sufficient. Init clone leaves are 96 successes
+and 590 failures of `-10` (`ECHILD`). The first failure enters at
+L1101789 (call 23945) and leaves at L1102179. kmsg L1102213 is
+`Could not start service 'vendor.ril-daemon' ... Failed to fork: No child processes`
+(590 such lines). `linux-run: socket carrier initialization: errno 104`
+appears 600 times, first at L1102107, immediately before L1102178
+`[linux-abi] clone: parent errno -10 (E?)`; the child has not run a
+guest syscall (599 such lines). 104 is Linux `ECONNRESET`
+(`errno::from_darwin` of Darwin `ECONNRESET`, not Darwin's raw 54). The
+socket carrier is the binder host's SCM stream a fork child opens in
+`init_binder` before any guest syscall. A readable hello shorter than
+its frame was classified as the peer's EOF, the host dropped the
+socket, and the child saw the reset. Clone is not dead after that: the
+last successful init clone is L1340112, pid 14438. Lookup did not hold.
+The first `newfstatat` of `persistent.sqlite` is `ENOENT` at L125528,
+and the linux-trace at L125527 is `area=image` with the host under
+`.../root/data/misc/keystore/persistent.sqlite`. `/data` is a writable
+directory. Create succeeded (`openat`=7 at L125535). The journal was
+created (`openat`=9) and `unlinkat` returned 0 at L125735.
+`newfstatat` of that journal is `EACCES` at L125765, and again at
+L125821, L125869, L125875, and L126010. keystore2 pid 14183 took signal
+6 at L207362. A name created in a searchable writable directory and then
+removed must be `ENOENT`, including when lookup of the parent would have
+chosen the image and the image host would have answered `EACCES`. That
+has not been remeasured. `/` lookup is not completed. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

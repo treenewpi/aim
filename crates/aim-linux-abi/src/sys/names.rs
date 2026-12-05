@@ -382,6 +382,7 @@ pub fn errno_name(e: i32) -> &'static str {
         7 => "E2BIG",
         8 => "ENOEXEC",
         9 => "EBADF",
+        10 => "ECHILD",
         11 => "EAGAIN",
         12 => "ENOMEM",
         13 => "EACCES",
@@ -403,6 +404,7 @@ pub fn errno_name(e: i32) -> &'static str {
         40 => "ELOOP",
         61 => "ENODATA",
         95 => "EOPNOTSUPP",
+        104 => "ECONNRESET",
         _ => "E?",
     }
 }
