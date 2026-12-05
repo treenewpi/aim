@@ -873,8 +873,53 @@ start 19:51:16.668 Asia/Kuala_Lumpur / 20:51:16.668 JST (the meta
 21:01:18 JST is the end), elapsed 601.332s, init pid 17126 exit=None.
 Accepted fds are now capped at the handshake slots, a queue-root failure
 including `EMFILE` closes the socket after one attempt and is not a
-ready child, and the retained fd ends when the worker ends. That has
-not been remeasured. `/` lookup is not completed. This is not a boot.
+ready child, and the retained fd ends when the worker ends. The
+remeasure is the next paragraph. `/` lookup is not completed. This is
+not a boot.
+`7f1196cbaae234e2fff0087deff7fbf2f38b38a7` was remeasured on Mac. It is
+not a boot. There is no `system_server` execve and no `boot_completed`.
+The archive is `/workspace/logs-boot-7f1196c.tar.gz` SHA256
+`c541e77d36e1f3792d5d211378b6eb8551868d90987b81ca63a985c55d99af72`. The
+sidecar is SHA256
+`43b41fa94f3842ab2f60fe7647b583cd9d522f2dcc495846e8321d7f220399de`
+(byte-identical to the inner archive, 91 lines). The guest stderr extract
+is SHA256
+`0cd9d15840d8b8ed67a6e187f3975070fbdab319723c6bdb798348e47b81991e`
+(20,884,257 lines, 2344362238 bytes). `08-harness.stderr` in that extract
+is empty (0 bytes). The `9ae1804` EMFILE, init `ECHILD`, and carrier
+regression did not recur. Socket carrier initialization=0. Host and guest
+`socket carrier queue root` and `Too many open files (os error 24)` are
+0; on `9ae1804` that queue-root line was 4696. Init clone leaves=1724,
+ok=1724, fail=0. The 1724 includes the hex leaves `= 0x186a0` at L14989
+and `= 0x186a1` at L15119. All-process clone leave `-10`=1, printed
+`ECHILD`, and it is not init: pid 18811 at L223344. kmsg
+`Failed to fork: No child processes`=0. A separate stdio payload
+`Failed to fork\n` occurs once, at L223346, pid 18811. That payload is
+not the kmsg count. The last successful init clone is L20883885 pid
+21082. Broken pipe lines: 0. Status 127 lines: 0. Neither count is a fix
+of the broken-pipe failure. `vendor.ril-daemon` started pid 18869 at
+L1106503 and has no later Service exit or fail line in this log.
+`app_process64` `execve` enter=117, 117 unique pids (first 18821 at
+L858020, last 21076 at L20851048). `starting service 'zygote'`=117. All
+117 received signal 9 (first L887590 pid 18821, last L20879949 pid
+21076). kmsg `Failed to fork` for zygote=0, and there is no "Could not
+restart" for it. Every one of those processes still dies. Lookup held.
+The first `persistent.sqlite` linux-trace is `area=image` at L126937.
+Journal create=4 and unlink=4. Post-unlink journal and wal `newfstatat`
+`ENOENT`=14 and 14. `EACCES`=0. keystore2 pid 18791 has no Service
+signal or exit line and did not abort. That absence is not a fix of
+keystore2. The remaining stop is netd. `Service 'netd' received signal
+6` is 117, 117 unique pids (first pid 18819 at L887200, last pid 21077
+at L20879661). The first zygote signal 9 at L887590 follows that first
+netd signal 6, and the later pairs keep that order. The replacement
+netd's own failure paths call `exit(1)`, which is a status, not signal
+6. These lines do not include the abort message or the syscall before
+L887200, so the caller of `abort` is not identified. lmkd stayed up.
+Unexpected=0. apexd-bootstrap Activated 4, formal 35. `reboot,*`=0. Init
+start 20:18:02.602 Asia/Kuala_Lumpur / 21:18:02.602 JST (the meta
+21:28:13 JST is the end), elapsed 610.398s, init pid 18768 exit=None,
+still running at the 600s bound. `/` lookup is not completed. This is
+not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and
