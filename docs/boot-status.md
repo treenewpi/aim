@@ -1013,6 +1013,67 @@ one map: only the first is pid 1, and a later member receives a distinct
 guest pid from it. That has not been remeasured. Broken pipe and keystore2
 did not start on this short run; neither is fixed. `/` lookup is not
 completed. This is not a boot.
+`edee7fd0fc574a14e9756af8ea03141be71a2226` was remeasured on Mac. It is
+not a boot. Init ran. The archive is
+`/workspace/logs-boot-edee7fd.tar.gz` SHA256
+`2edb102f02094dedb1c7f2473d1c809cb10187f0efefa3093bc48d806668464b`. The
+sidecar is SHA256
+`4303db7598d06c78cf528968a7e2a7b661570ec28afe0041f21be31c2b881c81`
+(inner `SHA256SUMS` byte-identical, 91/91, no `./` prefix). Parent
+`222e96c4b805e5b31a3704fd51c924edd0b4991c`, worktree clean. `Cargo.lock`
+SHA256
+`7c5398c25903c8b014fdb094b5113fc2b4195ccff481b01f48678bf12cde1ac5`.
+`linux-run` SHA256
+`ff5db74b7f87f96fded8f0622f22092d2fe1eb71145ee3102e6801a109bdb7bc`,
+size 7583168. `08-init-guest.stderr` SHA256
+`36131fdb17d8aa2343bfcde2aea30c523c9fb69289e7373c8b1cd83de7ef92f5`,
+21373 lines. `09-final.txt` SHA256
+`37c984973538d05a39840984eb236361fc756973089cb697253d6437509567ff`.
+property-r1 PASS. integrated-r1 and integrated-r2 PASS: serving
+`dev.aim.ping pid=4`; binder reply `value=2 server_pid=4 caller_pid=5`;
+serve host 23592 and call host 23595 on r1. `boot_completed=0`.
+`system_server` execve=0 (four `system_server` hits are property-path
+opens only). The meta start 23:07:04 JST is the end; elapsed_s=1.661;
+derived start 22:07:02.339 Asia/Kuala_Lumpur / 23:07:02.339 JST. Harness
+pid 23663 exit=0 timed_out=false. init-probe host pid 23665 exit=None
+timed_out=true. Binder `dev.aim.init.23663`. Init `getpid()`=1 at L6 and
+L3450 (host 23665). `gettid()`=1 at L18180 and L18201 around
+`SetupCgroups`. Children: getpid 2 host 23669, 3 host 23670, 4 host
+23671. `faccessat("/proc/cgroups")`=0 at L18203–18205.
+`Cgroups support in kernel is not enabled`=0.
+`Cgroup setup can be done only by init process`=0. No explicit
+`SetupCgroups` success or fail line; the action advanced to
+`SetKptrRestrict` (L18198 then L20020). `mkdir /sys/fs/cgroup`=0. Mount
+`blkio` `/dev/blkio`=0. `cgroup2` `/sys/fs/cgroup` first `EINVAL` with
+`memory_recursiveprot` (L18495) then =0 without that option (L18593).
+Mount `cpu` `/dev/cpuctl`=0. Mount `cpuset` `/dev/cpuset`=0
+(L18848–18916). `mkdir` `apps`=0, `system`=0, `uid_0`=0,
+`uid_0/pid_3`=0, `uid_0/pid_4`=0. `openat /sys/fs/cgroup`=17. `+memory`
+writes to `cgroup.subtree_control` failed `ENOENT` under
+`/sys/fs/cgroup`, `apps`, `system`, and `uid_0`. Memory stays
+unavailable. Init clone ok=6 (hex `0x186a0`, `0x186a1`, `0x186a2` and
+decimal 2, 3, 4) fail=0. Carrier=0, `EMFILE`=0, Broken pipe=0, status
+127=0, `Failed to fork`=0. Those zeroes are not a fix. The stop: both
+children were still alive. L20714–20721
+`openat(…/uid_0/pid_3/cgroup.procs)`=18, `write` of 1 byte = -3
+(`ESRCH`). L20722 kmsg `Failed to write '3' to
+/sys/fs/cgroup/system/uid_0/pid_3/cgroup.procs: No such process`. L20734
+`createProcessGroup(0, 3, 0)` failed for service `ueventd`. Guest pid 3
+is host 23670. L21055–21062 the same for pid 4, write = -3 (`ESRCH`).
+L21063 `Failed to write '4' …/pid_4/cgroup.procs`. L21082
+`createProcessGroup(0, 4, 0)` failed for service `apexd-bootstrap`.
+L21089 fatal. L21113, L21190 and L21373 guest-requested reboot
+`bootloader,bootstrap-apexd-failed`. Guest pid 4 is host 23671. L6536–6539
+`openat("/proc/1/oom_score_adj")`=4, write = -3 (`ESRCH`). L6543 kmsg
+`Unable to write -1000 to /proc/1/oom_score_adj: No such process`. The
+path opened; the write looked up the guest pid as a host pid. netd,
+zygote, keystore2, lmkd and ril-daemon were not started (property or
+`.rc` parse only). `app_process64` execve=0. apexd Activated=0.
+keystore2 was not started; it is not fixed. `/` lookup is not completed.
+The `edee7fd`, `222e96c`, `525d4cc` and `7f1196c` counts above are
+unchanged. A pid written as file contents or named as a path component
+is a guest pid, translated as `getpid`, `kill` and `wait` translate it.
+That translation has not been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

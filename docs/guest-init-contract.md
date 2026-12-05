@@ -422,7 +422,10 @@ legacy cpuset). init's `mkdir` there makes a group with its control files,
 `write` and `copy` set a control file as the kernel does (or fail as it
 does: no file can be made, the root cpuset's masks are read-only), and
 `rmdir` removes an empty group. Which group each task is in is the layer's
-(`sys/cgroup.rs`), in `<runtime>/cgroup-v1/<controller>.tasks`.
+(`sys/cgroup.rs`), in `<runtime>/cgroup-v1/<controller>.tasks`. The id
+written to `cgroup.procs` or `tasks`, and a pid named in a `/proc/<pid>`
+path, is the guest pid `getpid` reports. An id that is not in the
+namespace stays `ESRCH`.
 
 The cgroup v2 hierarchy (`Cgroups2` in `cgroups.json`) is the one
 exception: zygote aborts a fork when `createProcessGroup` cannot make

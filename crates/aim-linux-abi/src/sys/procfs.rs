@@ -2348,27 +2348,39 @@ pub(super) fn current_fd_link(guest: &str) -> Option<Result<i32, Errno>> {
     Some(Ok(fd))
 }
 
-/// The thread of this process whose `comm` a canonical path names.
+/// The thread of this process whose `comm` a canonical path names. The
+/// path component is a guest pid or tid.
 fn comm_tid(canon: &str) -> Option<i32> {
     let rest = canon.strip_prefix("/proc/")?.strip_suffix("/comm")?;
-    let (p, tid) = match rest.split_once("/task/") {
+    let (proc_id, thread_id) = match rest.split_once("/task/") {
         Some((p, t)) => (p.parse().ok()?, t.parse().ok()?),
         None => {
             let t: i32 = rest.parse().ok()?;
-            (super::thread::owner(t), t)
+            (t, t)
         }
     };
-    (p == pid() && super::thread::find(tid).is_some()).then_some(tid)
+    let host = super::pidns::syscall_pid(proc_id).ok()?;
+    if host != pid() {
+        return None;
+    }
+    let tid = if thread_id == proc_id {
+        host
+    } else {
+        super::pidns::syscall_pid(thread_id).ok()?
+    };
+    super::thread::find(tid).is_some().then_some(tid)
 }
 
-/// The process of `/proc/<pid>/oom_score_adj` or
-/// `/proc/<pid>/task/<tid>/oom_score_adj`, when it exists.
+/// The host pid of `/proc/<pid>/oom_score_adj` or
+/// `/proc/<pid>/task/<tid>/oom_score_adj`, when that guest pid exists.
+/// The path component is a guest pid.
 fn oom_score_adj_pid(canon: &str) -> Option<i32> {
     let rest = canon
         .strip_prefix("/proc/")?
         .strip_suffix("/oom_score_adj")?;
-    let p: i32 = rest.split('/').next()?.parse().ok()?;
-    node(canon).is_some().then_some(p)
+    let guest: i32 = rest.split('/').next()?.parse().ok()?;
+    let host = super::pidns::syscall_pid(guest).ok()?;
+    node(canon).is_some().then_some(host)
 }
 
 const O_ACCMODE: u64 = 3;

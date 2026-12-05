@@ -741,7 +741,10 @@ is `EIO`. Preinstalled bootstrap apexes do not load that table.
   that map. Only the first is guest pid 1. A later member, including a
   `linux-run` that enters the map already created, receives the next guest
   pid from it. `SO_PEERCRED`, `SCM_CREDENTIALS`, and the binder service
-  owner pid use the same translation. A `linux-run` started without a table
+  owner pid use the same translation. A process id written as file
+  contents (`cgroup.procs`, `tasks`) or named as a `/proc/<pid>` path
+  component is that guest pid, translated the same way. A pid that is not
+  in the namespace stays ESRCH. A `linux-run` started without a table
   and without a binder (tests, a debugging shell) gets a private one and is
   pid 1 there: a namespace of itself and its descendants, which die with it
   as with a namespace's init. A shell joins a boot's namespace with
