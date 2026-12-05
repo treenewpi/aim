@@ -172,7 +172,9 @@ reply and each announcement is one datagram sent to the listening names
 (a dump is several reads, as on Linux). Port ids are the process id, then
 negative numbers, as Linux autobinds. Supported: RTM_GETLINK (dump and by
 index or name), RTM_GETADDR dumps, RTM_NEWLINK/RTM_SETLINK (flags, MTU),
-RTM_NEWADDR, RTM_DELADDR, RTM_GETROUTE dumps of the IPv6 table, and the
+RTM_NEWADDR, RTM_DELADDR, RTM_GETROUTE dumps of the IPv6 table and of
+every route a completed RTM_NEWROUTE recorded, RTM_NEWRULE/RTM_DELRULE/
+RTM_GETRULE for the same kind of recorded rule table, and the
 groups RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR,
 RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_PREFIX and RTNLGRP_ND_USEROPT. An address
 keeps the lifetimes RTM_NEWADDR gives
@@ -180,10 +182,11 @@ it (IFA_CACHEINFO, as IpClient sets a lease's): it is reported with the
 seconds left, deprecated when its preferred lifetime runs out and removed
 when its valid one does, both announced; they are checked whenever a
 process looks at the devices, which a process following the Mac's network
-does every 2 s. There is no IPv4 routing table (netd keeps those routes as
-bookkeeping, and the host routes); RTM_GETNEIGH and RTM_GETRULE dump
-nothing. Other requests are EOPNOTSUPP, other netlink families
-EPROTONOSUPPORT.
+does every 2 s. FIB rules and routes added with RTM_NEWRULE and
+RTM_NEWROUTE are recorded and returned by a later dump; deleting one
+removes that record. The table starts empty. The host still routes
+every socket. RTM_GETNEIGH dumps nothing. Other requests are
+EOPNOTSUPP, other netlink families EPROTONOSUPPORT.
 
 **IPv6 configuration.** `/proc/sys/net/ipv6/conf/{all,default,lo,eth0}`
 hold Linux 6.6's per-device IPv6 configuration (`ipv6_devconf`, and

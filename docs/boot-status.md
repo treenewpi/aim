@@ -1132,6 +1132,24 @@ interpreter and could return `EOPNOTSUPP` with nothing recorded. Hooks
 that are only recorded no longer take that path. This has not been remeasured. The
 pid map, getpid 1, and `cgroup/+memory` are not fully fixed. This is
 not a boot.
+`fd81df53e96d9167822b791c5886b49337eedd74` was remeasured on Mac. It is
+not a boot. Parent `d0256e49cec8deb8a2c8379e83675f3317f6c2ac`. The
+readable gzip `08-init-guest.stderr.gz` SHA256 is
+`ce40ebb835e190a4b0e9ed2fce7c13d60e57543867f492bcb3ba8b17ff8ce20d`.
+The probe is absent. First netd is guest 46 / host 31264. That process
+completed 14 `bpf(0x8)` attaches and 14 `bpf(0x10)` queries, each
+returning 0, with no self-SIGABRT in that window. Those returns are not
+this stop. Later, still that process: AF_NETLINK sockets, then `writev`
+of 28 bytes and a `read` of 20, twice, then `writev` of 60 bytes and
+`recvfrom` of 36. Then `writev` to fd 3 of 87, 102, 35 and 24 bytes.
+Those payloads are not in the trace, so the log text and any netlink
+error code are not known. Then closes, an `mprotect` sequence, and
+`exit_group(0x2)` at L10891128. kmsg `Service 'netd' (pid 46) exited
+with status 2` at L10894986. The `mprotect` sequence is not the cause.
+Hypothesis, not log-proven: status 2 is `RouteController::Init`. A
+completed rule or route add now records the state a later dump returns,
+and an unimplemented netlink type still returns an error. This has not
+been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

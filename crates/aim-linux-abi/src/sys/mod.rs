@@ -93,6 +93,7 @@ mod net;
 mod netif;
 mod netlink;
 mod netlink_audit;
+mod netlink_fib;
 mod packet;
 mod park;
 mod pidns;

@@ -21,11 +21,13 @@
 //! finds it refused.
 //!
 //! - Dumps: RTM_GETLINK, RTM_GETADDR, RTM_GETROUTE (the kernel's IPv6
-//!   table, `addrconf`; there is no IPv4 one); RTM_GETNEIGH and
-//!   RTM_GETRULE dump nothing (no neighbours or rules: the host routes
-//!   every socket).
+//!   table plus every route a completed RTM_NEWROUTE recorded),
+//!   RTM_GETRULE (every rule a completed RTM_NEWRULE recorded; an empty
+//!   table is an empty list). RTM_GETNEIGH dumps nothing.
 //! - Changes: RTM_NEWLINK/RTM_SETLINK (flags, MTU), RTM_NEWADDR,
-//!   RTM_DELADDR; with CAP_NET_ADMIN.
+//!   RTM_DELADDR, RTM_NEWRULE/RTM_DELRULE, RTM_NEWROUTE/RTM_DELROUTE;
+//!   with CAP_NET_ADMIN. A change that returns success has recorded the
+//!   guest-visible rule or route. An unimplemented type is EOPNOTSUPP.
 //! - Groups: RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR,
 //!   RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_PREFIX and RTNLGRP_ND_USEROPT (a
 //!   router advertisement's RDNSS).
@@ -70,6 +72,8 @@ const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_GETNEIGH: u16 = 30;
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
 const RTM_GETRULE: u16 = 34;
 
 const IFLA_ADDRESS: u16 = 1;
@@ -834,6 +838,91 @@ fn route_msg(ty: u16, flags: u16, seq: u32, portid: u32, r: &Route6) -> Vec<u8> 
     nlmsg(ty, flags, seq, portid, &b)
 }
 
+/// RTM_NEWRULE for a recorded rule (`fib_nl_fill_rule`).
+fn rule_msg(flags: u16, seq: u32, portid: u32, r: &super::netlink_fib::Rule) -> Vec<u8> {
+    let mut b = vec![
+        r.family,
+        r.dst_len,
+        r.src_len,
+        r.tos,
+        super::netlink_fib::table_byte(r.table),
+        0,
+        0,
+        r.action,
+    ];
+    b.extend_from_slice(&r.flags.to_le_bytes());
+    attr(&mut b, 6, &r.priority.to_le_bytes());
+    if r.table != 0 {
+        attr(&mut b, 15, &r.table.to_le_bytes());
+    }
+    if r.fwmark != 0 {
+        attr(&mut b, 10, &r.fwmark.to_le_bytes());
+    }
+    if r.fwmask != 0 {
+        attr(&mut b, 16, &r.fwmask.to_le_bytes());
+    }
+    if !r.iif.is_empty() {
+        let mut name = r.iif.as_bytes().to_vec();
+        name.push(0);
+        attr(&mut b, 3, &name);
+    }
+    if !r.oif.is_empty() {
+        let mut name = r.oif.as_bytes().to_vec();
+        name.push(0);
+        attr(&mut b, 17, &name);
+    }
+    if r.uid_start != 0 || r.uid_end != u32::MAX {
+        let mut range = r.uid_start.to_le_bytes().to_vec();
+        range.extend_from_slice(&r.uid_end.to_le_bytes());
+        attr(&mut b, 20, &range);
+    }
+    if !r.dst.is_empty() {
+        attr(&mut b, 1, &r.dst);
+    }
+    if !r.src.is_empty() {
+        attr(&mut b, 2, &r.src);
+    }
+    if let Some(target) = r.goto_target {
+        attr(&mut b, 4, &target.to_le_bytes());
+    }
+    nlmsg(RTM_NEWRULE, flags, seq, portid, &b)
+}
+
+/// RTM_NEWROUTE for a route RTM_NEWROUTE recorded.
+fn stored_route_msg(ty: u16, flags: u16, seq: u32, portid: u32, r: &super::netlink_fib::Route) -> Vec<u8> {
+    let mut b = vec![
+        r.family,
+        r.dst_len,
+        r.src_len,
+        r.tos,
+        super::netlink_fib::table_byte(r.table),
+        r.protocol,
+        r.scope,
+        r.kind,
+    ];
+    b.extend_from_slice(&r.flags.to_le_bytes());
+    attr(&mut b, RTA_TABLE, &r.table.to_le_bytes());
+    if !r.dst.is_empty() {
+        attr(&mut b, RTA_DST, &r.dst);
+    }
+    if !r.src.is_empty() {
+        attr(&mut b, 2, &r.src);
+    }
+    if !r.gateway.is_empty() {
+        attr(&mut b, RTA_GATEWAY, &r.gateway);
+    }
+    if let Some(index) = r.oif {
+        attr(&mut b, RTA_OIF, &index.to_le_bytes());
+    }
+    attr(&mut b, RTA_PRIORITY, &r.priority.to_le_bytes());
+    if r.mtu != 0 {
+        let mut metrics = Vec::new();
+        attr(&mut metrics, 2, &r.mtu.to_le_bytes());
+        attr(&mut b, RTA_METRICS, &metrics);
+    }
+    nlmsg(ty, flags, seq, portid, &b)
+}
+
 /// The attributes after a fixed header of `hdr` bytes in `body`.
 pub(super) fn attrs(body: &[u8], hdr: usize) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
@@ -929,16 +1018,39 @@ fn request(
             Ok(())
         }
         RTM_GETROUTE if dump => {
-            // The IPv6 table; there is no IPv4 one (netd's routes are its
-            // bookkeeping).
-            if matches!(body.first(), None | Some(0) | Some(10)) {
-                for r in netif::routes6() {
-                    out.push(route_msg(RTM_NEWROUTE, multi, seq, portid, &r));
+            let family = body.first().copied().unwrap_or(0);
+            match super::netlink_fib::routes(family) {
+                Ok(routes) => {
+                    if matches!(family, 0 | 10) {
+                        for r in netif::routes6() {
+                            out.push(route_msg(RTM_NEWROUTE, multi, seq, portid, &r));
+                        }
+                    }
+                    for r in routes {
+                        out.push(stored_route_msg(RTM_NEWROUTE, multi, seq, portid, &r));
+                    }
+                    Ok(())
                 }
+                Err(error) => Err(error),
             }
-            Ok(())
         }
-        RTM_GETNEIGH | RTM_GETRULE if dump => Ok(()),
+        RTM_GETRULE if dump => {
+            let family = body.first().copied().unwrap_or(0);
+            match super::netlink_fib::rules(family) {
+                Ok(rules) => {
+                    for r in rules {
+                        out.push(rule_msg(multi, seq, portid, &r));
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+        RTM_GETNEIGH if dump => Ok(()),
+        RTM_NEWRULE => admin().and_then(|()| super::netlink_fib::new_rule(flags, body)),
+        RTM_DELRULE => admin().and_then(|()| super::netlink_fib::delete_rule(body)),
+        RTM_NEWROUTE => admin().and_then(|()| super::netlink_fib::new_route(flags, body)),
+        RTM_DELROUTE => admin().and_then(|()| super::netlink_fib::delete_route(body)),
         RTM_NEWLINK | RTM_SETLINK => admin().and_then(|()| {
             if body.len() < 16 {
                 return Err(EINVAL);
@@ -1421,6 +1533,102 @@ mod tests {
         assert!((1799..=1800).contains(&word(0)) && (3599..=3600).contains(&word(4)));
         let (_, f) = at.iter().find(|(t, _)| *t == IFA_FLAGS).unwrap();
         assert_eq!(u32::from_le_bytes((*f).try_into().unwrap()), 0);
+    }
+
+    /// A completed rule or route add is the record a later dump returns.
+    /// An empty table stays an empty dump. An unknown type is not success.
+    #[test]
+    fn a_recorded_rule_is_what_a_later_dump_returns() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::netlink::tests::a_recorded_rule_is_what_a_later_dump_returns",
+        ) {
+            return;
+        }
+        let (_view, _) = crate::vfs::test_view();
+        let create = NLM_F_REQUEST | NLM_F_ACK | 0x400;
+        let dump = |family: u8, ty: u16| {
+            let mut out = Vec::new();
+            let err = request(ty, NLM_F_REQUEST | NLM_F_DUMP, 1, 1, &[family, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut out);
+            assert_eq!(err, 0, "dump {ty} family {family}");
+            assert_eq!(
+                u16::from_le_bytes([out.last().unwrap()[4], out.last().unwrap()[5]]),
+                NLMSG_DONE
+            );
+            out
+        };
+        let listed = |out: &[Vec<u8>], ty: u16| {
+            out.iter()
+                .filter(|m| u16::from_le_bytes([m[4], m[5]]) == ty)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let word = |msg: &[u8], ty: u16| -> u32 {
+            let (_, v) = attrs(&msg[16..], 12).into_iter().find(|(t, _)| *t == ty).unwrap();
+            u32::from_le_bytes(v.try_into().unwrap())
+        };
+
+        let before = listed(&dump(2, RTM_GETRULE), RTM_NEWRULE);
+        // Header plus priority, table, mark and mask: the 60-byte request.
+        let mut legacy = vec![2u8, 0, 0, 0, 0, 0, 0, 1];
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        attr(&mut legacy, 6, &16_000u32.to_le_bytes());
+        attr(&mut legacy, 15, &99u32.to_le_bytes());
+        attr(&mut legacy, 10, &1u32.to_le_bytes());
+        attr(&mut legacy, 16, &1u32.to_le_bytes());
+        assert_eq!(16 + legacy.len(), 60);
+        assert_eq!(request(RTM_NEWRULE, create, 2, 1, &legacy, &mut Vec::new()), 0);
+        assert_eq!(request(RTM_NEWRULE, create, 3, 1, &legacy, &mut Vec::new()), errno::EEXIST);
+        let mut absent = legacy.clone();
+        absent[16..20].copy_from_slice(&16_001u32.to_le_bytes());
+        assert_eq!(
+            request(RTM_NEWRULE, NLM_F_REQUEST | NLM_F_ACK, 4, 1, &absent, &mut Vec::new()),
+            errno::ENOENT
+        );
+        let after = listed(&dump(2, RTM_GETRULE), RTM_NEWRULE);
+        assert_eq!(after.len(), before.len() + 1);
+        let added = after.iter().find(|m| word(m, 6) == 16_000).unwrap();
+        assert_eq!(word(added, 15), 99);
+        assert_eq!(added[16 + 7], 1);
+        assert_eq!(request(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, 5, 1, &added[16..], &mut Vec::new()), 0);
+        assert_eq!(listed(&dump(2, RTM_GETRULE), RTM_NEWRULE).len(), before.len());
+        assert_eq!(request(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, 6, 1, &legacy, &mut Vec::new()), errno::ENOENT);
+
+        let mut unreachable = vec![10u8, 0, 0, 0, 0, 0, 0, 7];
+        unreachable.extend_from_slice(&0u32.to_le_bytes());
+        attr(&mut unreachable, 6, &32_000u32.to_le_bytes());
+        assert_eq!(request(RTM_NEWRULE, create, 7, 1, &unreachable, &mut Vec::new()), 0);
+        let v6 = listed(&dump(10, RTM_GETRULE), RTM_NEWRULE);
+        let hit = v6.iter().find(|m| word(m, 6) == 32_000).unwrap();
+        assert_eq!(hit[16 + 7], 7);
+        assert!(attrs(&hit[16..], 12).iter().all(|(t, _)| *t != 15));
+        assert!(listed(&dump(2, RTM_GETRULE), RTM_NEWRULE).iter().all(|m| word(m, 6) != 32_000));
+        assert_eq!(request(RTM_DELRULE, NLM_F_REQUEST | NLM_F_ACK, 8, 1, &hit[16..], &mut Vec::new()), 0);
+
+        let mut route = vec![2u8, 0, 0, 0, 0, 4, 253, 1];
+        route.extend_from_slice(&0u32.to_le_bytes());
+        attr(&mut route, RTA_TABLE, &97u32.to_le_bytes());
+        attr(&mut route, RTA_OIF, &netif::LO.to_le_bytes());
+        attr(&mut route, RTA_DST, &[0, 0, 0, 0]);
+        let v4_before = listed(&dump(2, RTM_GETROUTE), RTM_NEWROUTE);
+        assert_eq!(request(RTM_NEWROUTE, create | NLM_F_EXCL, 9, 1, &route, &mut Vec::new()), 0);
+        assert_eq!(request(RTM_NEWROUTE, create | NLM_F_EXCL, 10, 1, &route, &mut Vec::new()), errno::EEXIST);
+        let v4 = listed(&dump(2, RTM_GETROUTE), RTM_NEWROUTE);
+        assert_eq!(v4.len(), v4_before.len() + 1);
+        let stored = v4.iter().find(|m| word(m, RTA_TABLE) == 97).unwrap();
+        assert_eq!(word(stored, RTA_OIF), netif::LO);
+        assert_eq!(request(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, 11, 1, &stored[16..], &mut Vec::new()), 0);
+        assert_eq!(listed(&dump(2, RTM_GETROUTE), RTM_NEWROUTE).len(), v4_before.len());
+        assert_eq!(request(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, 12, 1, &route, &mut Vec::new()), errno::ENOENT);
+
+        let mut missing = vec![2u8, 0, 0, 0, 0, 4, 253, 1];
+        missing.extend_from_slice(&0u32.to_le_bytes());
+        attr(&mut missing, RTA_TABLE, &97u32.to_le_bytes());
+        attr(&mut missing, RTA_OIF, &99u32.to_le_bytes());
+        assert_eq!(request(RTM_NEWROUTE, create, 13, 1, &missing, &mut Vec::new()), ENODEV);
+        assert_eq!(listed(&dump(2, RTM_GETROUTE), RTM_NEWROUTE).len(), v4_before.len());
+
+        assert_eq!(request(28, NLM_F_REQUEST | NLM_F_ACK, 14, 1, &legacy, &mut Vec::new()), EOPNOTSUPP);
+        assert_eq!(request(RTM_GETRULE, NLM_F_REQUEST | NLM_F_DUMP, 15, 1, &[17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut Vec::new()), 97);
     }
 
     #[test]
