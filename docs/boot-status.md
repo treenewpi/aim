@@ -1209,6 +1209,42 @@ directory, so a later `BPF_OBJ_GET` of a pinned path opens that object.
 A 16-byte attr is the `BPF_OBJ_*` prefix: `BPF_F_RDONLY` and the retry
 with `file_flags` 0 both open it. A path with nothing pinned is
 `ENOENT`. This has not been remeasured. This is not a boot.
+`c54b4d474c84a1f9104ddfca16a94de0084214ab` was remeasured on Mac. It is
+not a boot, and it is not a fix for the status 1 stop above. Parent
+`475bf07f28951aa05b71e43610077f8060959a13`. First netd is host 42398,
+guest 46, and it still `exit_group(0x1)` (kmsg status 1). In that
+lifetime one `iptables-restore` / `ip6tables-restore` pair (hosts 42403
+/ 42404) still does a 16-byte `BPF_OBJ_GET` `ENOENT`, logs `bpf: failed
+to get bpf object`, and `exit_group(0x2)`. After `wait4`, writev sizes
+on the logd socket match `IptablesRestoreController::maybeLogStderr` (a
+1062-byte command and about a 209-byte and a 212-byte error). Those
+payloads were not captured, so that is a size match only. Those restore
+failures are observations. After the children were reaped, the same
+netd thread finished RouteController work: `NETLINK_ROUTE`, `ioctl`
+`SIOCGIFINDEX` (`0x8933`) `ENODEV` at L914759, and a successful
+open/fchmod/fchown/write of `/data/misc/net/rt_tables` at
+L914767–L914775, so `Controllers::init()` returned. How
+`enableBandwidthControl` returned far enough for that to run stays
+open. The 16-byte `BPF_OBJ_GET` `ENOENT`, `bpf: failed to get bpf
+object`, the restore `exit_group(0x2)`, keep-pins, the size-0x98
+`OBJ_GET` success, attach and query returning 0, and xtables
+`SOCK_RAW` / `IPT_SO` success do not cause or close this status 1.
+`BPF_OBJ_PIN` / `BPF_OBJ_GET` and the bpffs mount are unchanged, and
+the 16-byte `ENOENT` is still present in that remasure. After init,
+`NetlinkManager::start` opened `NETLINK_KOBJECT_UEVENT` and
+`NETLINK_ROUTE`, then `socket(AF_NETLINK, ..., NETLINK_NFLOG)` returned
+-93 at L915015 and `NETLINK_NETFILTER` returned -93 at L915026. start
+still returned 0. `makeNFLogListener` then `eventfd2` = 21
+(L915049–L915051), `socket(AF_NETLINK, SOCK_DGRAM|CLOEXEC|NONBLOCK,
+NETLINK_NETFILTER)` = -93 (L915052–L915053), `close(21)`, a 117-byte
+writev to the logd socket (L915058–L915061), and `exit_group(0x1)` at
+L916236. `NETLINK_NETFILTER` (12) and `NETLINK_NFLOG` (5) are now real
+`AF_NETLINK` families. A completed nfnetlink ulog config
+(`NFULNL_CFG_CMD_PF_UNBIND`, `PF_BIND`, `BIND`, `UNBIND`, and
+`CFG_MODE`) is what a later dump on either family returns. A request
+without `NLM_F_ACK` queues no ack. An ack follows only a command that
+was recorded. An unimplemented type is still an error. This has not
+been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

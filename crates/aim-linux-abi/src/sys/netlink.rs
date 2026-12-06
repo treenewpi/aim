@@ -4,10 +4,10 @@
 //! and the link and address groups (EthernetTracker's and IpClient's
 //! NetlinkMonitors); and NETLINK_KOBJECT_UEVENT, whose one group carries
 //! the kernel's uevents (`uevent`) and the ones a privileged process hands
-//! the kernel to announce; NETLINK_AUDIT (`netlink_audit`) and
-//! NETLINK_GENERIC (`genetlink`), and NETLINK_USERSOCK for user protocols.
-//! Other netlink families are
-//! EPROTONOSUPPORT.
+//! the kernel to announce; NETLINK_AUDIT (`netlink_audit`),
+//! NETLINK_GENERIC (`genetlink`), NETLINK_NETFILTER and NETLINK_NFLOG
+//! (`netlink_nfnl`), and NETLINK_USERSOCK for user protocols. Other
+//! netlink families are EPROTONOSUPPORT.
 //!
 //! A netlink socket is a host AF_UNIX datagram socket bound to
 //! `<runtime>/netlink/<protocol>:<portid>-<groups>`, so poll, epoll and
@@ -31,6 +31,9 @@
 //! - Groups: RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR,
 //!   RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_PREFIX and RTNLGRP_ND_USEROPT (a
 //!   router advertisement's RDNSS).
+//! - nfnetlink ulog (`netlink_nfnl`): a completed config is what a later
+//!   dump returns. No `NLM_F_ACK` adds no ack. An unimplemented type is
+//!   an error.
 
 use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
@@ -44,6 +47,8 @@ use crate::errno::{self, EINVAL, ENODEV, EPERM, Errno};
 
 pub const NETLINK_ROUTE: u64 = 0;
 pub const NETLINK_USERSOCK: u64 = 2;
+pub const NETLINK_NFLOG: u64 = 5;
+pub const NETLINK_NETFILTER: u64 = 12;
 pub const NETLINK_KOBJECT_UEVENT: u64 = 15;
 pub const NETLINK_GENERIC: u64 = 16;
 use super::netlink_audit::NETLINK_AUDIT;
@@ -247,7 +252,9 @@ pub fn socket(ty: u64, proto: u64) -> Result<(i32, Socket), i64> {
     if ![
         NETLINK_ROUTE,
         NETLINK_USERSOCK,
+        NETLINK_NFLOG,
         NETLINK_AUDIT,
+        NETLINK_NETFILTER,
         NETLINK_KOBJECT_UEVENT,
         NETLINK_GENERIC,
     ]
@@ -1227,6 +1234,10 @@ pub fn send(fd: i32, s: &Socket, data: &[u8], dst: Option<(u32, u32)>, flags: i3
                 }
                 NETLINK_GENERIC => {
                     super::genetlink::request(ty, flags, seq, portid, &m[16..], &mut replies)
+                }
+                // nfnetlink, not the uevent announcement path.
+                NETLINK_NETFILTER | NETLINK_NFLOG => {
+                    super::netlink_nfnl::request(ty, flags, seq, portid, &m[16..], &mut replies)
                 }
                 _ => inject(&m[16..], cred),
             };
