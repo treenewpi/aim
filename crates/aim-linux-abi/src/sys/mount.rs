@@ -15,8 +15,10 @@
 //! private tmpfs. `mount` of fstype `sysfs` installs a kernfs whose
 //! host directory has the kernel's top-level mount points, including
 //! `/sys/fs`, and `sysfs_create_mount_point` for bpffs at
-//! `/sys/fs/bpf`. `mount` of fstype `bpf` installs an empty bpffs on
-//! that existing directory. `mount` of `cgroup2`, `cgroup`, or the
+//! `/sys/fs/bpf`. `mount` of fstype `bpf` uses the path map's bpffs
+//! directory when that path is already one, so a pin is a file there;
+//! otherwise it installs an empty bpffs on the existing directory.
+//! `mount` of `cgroup2`, `cgroup`, or the
 //! legacy `cpuset` fstype installs the hierarchy this layer implements
 //! (`docs/cgroups.md`): v2 has no resource controller, and v1 is only
 //! `cpu`, `cpuset`, and `blkio`. A missing path is not created here.
@@ -427,10 +429,24 @@ fn do_mount(a: [u64; 6]) -> Result<(), i64> {
             Ok(())
         }
         b"bpf" => {
-            // `bpf_fill_super`: a new bpffs root is mode 01777. The
-            // directory is the superblock. Pins are files in it. The
-            // mount point already exists; this does not create it.
-            let (dir, _, _, _) = tmpfs_dir(&[])?;
+            // `bpf_fill_super`: the root is mode 01777. The directory is
+            // the superblock. Pins are files in it. The mount point
+            // already exists; this does not create it. The path map's
+            // entry is that superblock (`<runtime>/bpf`): a second empty
+            // directory would hide a pin from a process that still
+            // resolves the path-map entry. A mount over some other
+            // filesystem still gets a new empty tree.
+            let dir = if let Some(shared) = vfs::path_map_fs_host(&target.guest, "bpf") {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &shared,
+                    std::fs::Permissions::from_mode(0o1777),
+                );
+                shared
+            } else {
+                let (dir, _, _, _) = tmpfs_dir(&[])?;
+                dir
+            };
             vfs::add_mount(&target.guest, dir, Area::Writable, "bpf", "bpf")
                 .map_err(|error| -(error as i64))?;
             Ok(())

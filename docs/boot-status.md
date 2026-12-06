@@ -1180,6 +1180,35 @@ are not reported successful. An `IPPROTO_RAW` raw socket is now the
 xtables socket: a completed replace is what a later get returns, and the
 kernel's initial policy entries are recorded the first time a built-in
 table is named. This has not been remeasured. This is not a boot.
+`475bf07f28951aa05b71e43610077f8060959a13` was remeasured on Mac. It is
+not a boot, and it is not a fix for the status 1 stop above. Parent
+`85a8ec210f3912c29587e06a0d78f1180e44ef41`. The guest stderr SHA256 is
+`f0f4ccaefd5c0d091875a65365393421a044e5cea5f9cdd046d30eb2dfbcb798`
+(17965345 lines). The `IPPROTO_RAW` socket and `IPT_SO` get/set return
+0, and `unable to initialize table` does not occur. netd still exits
+with `exit_group(0x1)`; kmsg status is 1. It is SIGKILLed as a process
+group and the loop is `exited 4 times` / apexd revert. The table-init
+result, attach and query returning 0, and the absence of status 2,
+signal 6, or netd `exit_group(0x2)` do not close that stop. There is no
+netd `Failed to initialize` payload. `bpf: failed to get bpf object`
+and `iptables-restore` / `ip6tables-restore` `exit_group(0x2)` are not
+a confirmed cause of that exit. First `iptables-restore` is host 39742.
+Immediately before `bpf: failed to get bpf object` (L911643), `Error
+occurred at line: 203` (L911655) and `exit_group(0x2)` (L911674),
+`bpf(0x7, attr, 0x10)` returns -2 (`ENOENT`) twice (L911614, L911618).
+First `ip6tables-restore` is host 39743: the same pair (L914291,
+L914293), then the same payload at line 176. `BPF_OBJ_GET` leaves 4294
+times: 3830 succeed (117 hosts; the first is L778394, host 39736,
+attr size 0x98) and 464 return `ENOENT`, every one from 232 hosts (116
+`iptables-restore` and 116 `ip6tables-restore`, two gets each).
+`BPF_OBJ_PIN` is 96/96, all from host 39736. The pathname of the
+`ENOENT` gets is not in the trace. Host 39736's pins were followed by
+mode 0440 and group 0xbbd on the writable bpffs. `mount` of bpf on the
+path-map bpffs now uses that
+directory, so a later `BPF_OBJ_GET` of a pinned path opens that object.
+A 16-byte attr is the `BPF_OBJ_*` prefix: `BPF_F_RDONLY` and the retry
+with `file_flags` 0 both open it. A path with nothing pinned is
+`ENOENT`. This has not been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and

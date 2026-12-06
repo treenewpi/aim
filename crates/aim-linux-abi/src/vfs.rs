@@ -1876,6 +1876,21 @@ pub fn kernel_fs_root(fstype: &str) -> Option<PathBuf> {
         .map(|(_, m)| m.host.clone())
 }
 
+/// The host directory of the path-map filesystem `fstype` published at
+/// exactly `guest`. Covered entries still count: the directory is the
+/// boot's copy of that filesystem, which `mount` of bpf keeps using.
+pub fn path_map_fs_host(guest: &str, fstype: &str) -> Option<PathBuf> {
+    let guest = guest.trim_end_matches('/');
+    let guest = if guest.is_empty() { "/" } else { guest };
+    let mounts = VFS.get()?.mounts.read().unwrap();
+    let host = mounts
+        .iter()
+        .find(|m| !m.own && m.guest == guest && m.fstype.as_deref() == Some(fstype))?
+        .host
+        .clone();
+    host.is_dir().then_some(host)
+}
+
 /// The cgroup v1 hierarchies mounted: each one's controller and the host
 /// directory of its root.
 pub fn cgroup_v1_hierarchies() -> Vec<(aim_storage::cgroup_v1::Controller, PathBuf)> {
