@@ -104,8 +104,21 @@ The design is the one Cygwin uses on Windows. The parent spawns a fresh
 5. **Handover.** A host thread of the parent serves the port. The child
    sends its reply port and receives the memory entries and the blob in one
    message. If the child dies first, a no-senders notification ends the
-   wait. `fork` returns once the child has restored the copied task state
-   and acknowledged that it is ready to resume. A parent that exits, execs
+   wait. `fork` returns the child's guest pid once the child has restored the copied
+   task state and acknowledged that it is ready to resume. Opening the
+   socket carrier (the binder host's SCM stream) is part of becoming
+   ready. The listener accepts only while a handshake slot is free, so
+   an accepted socket is not held without a bound. A queue-root failure,
+   including `EMFILE`, closes that socket after one attempt and is not a
+   completed hello. A thread that still cannot be created after a short
+   retry closes the socket too. A peer close is retried whether
+   `connect` reports `ECONNRESET` or `send` reports `EPIPE`. The errno
+   that persists stays that errno. A deadline is `ETIMEDOUT`, not `EIO`.
+   `EIO` and a timeout are not retried into success. If the carrier
+   still cannot be opened, that acknowledgement never arrives, the
+   parent reaps the reserved pid, and `fork` returns an error. The
+   parent does not observe a pid whose process has already exited. A
+   parent that exits, execs
    or dies of a signal waits for its other handovers (`wait_handovers`),
    since those children cannot start without it.
 6. **The child** maps every entry at its address. Only the heap window is

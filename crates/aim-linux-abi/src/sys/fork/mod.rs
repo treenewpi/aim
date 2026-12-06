@@ -96,11 +96,12 @@ fn own_files_thread_started(pid: i32, r: &Request) {
     if r.child_tid == 0 {
         return;
     }
+    let guest = super::pidns::clone_child_pid(pid);
     // SAFETY: guest word named by CLONE_CHILD_SETTID/CLEARTID.
     unsafe {
         if r.flags & CLONE_CHILD_SETTID != 0 {
             // Linux ignores a failed TID store during clone/exit.
-            let _ = super::user_memory::write_value(r.child_tid, &(pid as i32));
+            let _ = super::user_memory::write_value(r.child_tid, &guest);
         }
     }
     if r.flags & CLONE_CHILD_CLEARTID == 0 {
@@ -240,18 +241,28 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
         // SAFETY: trivial.
         thread_of: own_files_thread.then(|| unsafe { libc::getpid() }),
     };
-    let pid = match spawn::fork(ctx, &setup, runtime) {
+    let host = match spawn::fork(ctx, &setup, runtime) {
         Ok(pid) => pid,
         Err(e) => {
             for fd in done.into_iter().filter(|&fd| fd >= 0) {
                 // SAFETY: our pipe.
                 unsafe { libc::close(fd) };
             }
+            // This is the value the caller's `clone` returns. The child has
+            // not executed a guest instruction yet: its `execve` is a later
+            // syscall in that process, with its own pid.
+            crate::diag!(
+                "[linux-abi] clone: parent errno {e} ({}); the child has not run a guest syscall",
+                crate::sys::names::errno_name((-e) as i32)
+            );
             return e;
         }
     };
+    // spawn assigned this before the child ran. pidfd and wait stay on the
+    // host pid; the guest observes the translated one.
+    let pid = super::pidns::clone_child_pid(host);
     if own_files_thread {
-        own_files_thread_started(pid, &r);
+        own_files_thread_started(host, &r);
     }
     // SAFETY: guest pointers named by the caller's flags.
     unsafe {
@@ -260,7 +271,7 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
             let _ = super::user_memory::write_value(r.parent_tid, &pid);
         }
         if r.flags & CLONE_PIDFD != 0 {
-            let fd = super::wait::open_pidfd(pid, false);
+            let fd = super::wait::open_pidfd(host, false);
             if fd < 0 {
                 return fd;
             }
@@ -290,8 +301,13 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
 /// In the child, on its main thread before it resumes: what the clone
 /// flags ask of a new process. It returns 0.
 fn child_started(ctx: &mut GuestContext, stack: u64, set_tid: u64, clear_tid: u64) {
-    // SAFETY: trivial.
-    let pid = unsafe { libc::getpid() };
+    // SAFETY: trivial. The parent recorded this process's guest pid before
+    // the child was continued, and the table is restored before this call.
+    let host = unsafe { libc::getpid() };
+    let pid = super::pidns::clone_child_pid(host);
+    // SAFETY: the lean getpid/gettid path reads these. This is the main thread.
+    unsafe { crate::context::LINUX_ABI_PID = pid as u64 };
+    ctx.tid = pid as u64;
     // A new process has no clear_child_tid unless it asked for one.
     super::thread::set_tid_address([clear_tid, 0, 0, 0, 0, 0]);
     if set_tid != 0 {

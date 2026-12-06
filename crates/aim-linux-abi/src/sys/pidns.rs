@@ -36,22 +36,22 @@ fn me() -> i32 {
     unsafe { libc::getpid() }
 }
 
-fn bsd_info(pid: i32) -> Option<libc::proc_bsdinfo> {
+fn bsd_info(pid: i32) -> Option<crate::hostlibc::proc_bsdinfo> {
     // SAFETY: zeroed plain data, filled by proc_pidinfo up to its size.
     unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let mut info: crate::hostlibc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<crate::hostlibc::proc_bsdinfo>() as i32;
         let n = loop {
-            *libc::__error() = 0;
-            let n = libc::proc_pidinfo(
+            *crate::hostlibc::__error() = 0;
+            let n = crate::hostlibc::proc_pidinfo(
                 pid,
-                libc::PROC_PIDTBSDINFO,
+                crate::hostlibc::PROC_PIDTBSDINFO,
                 // Zombies too.
                 1,
-                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                (&mut info as *mut crate::hostlibc::proc_bsdinfo).cast(),
                 size,
             );
-            if n != size && *libc::__error() == libc::EINTR {
+            if n != size && *crate::hostlibc::__error() == libc::EINTR {
                 continue;
             }
             break n;
@@ -118,31 +118,85 @@ fn sweep_tables(tmp: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn context(exe: &Path) -> String {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("unreadable ({e})"));
+    let tmp = std::env::var_os("TMPDIR")
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "(unset)".into());
+    format!("exe={} cwd={cwd} TMPDIR={tmp}", exe.display())
+}
+
+/// Sibling `aim-lock-holder` when `cargo aim` published it; otherwise this
+/// `linux-run`, which serves the same holder arguments.
+fn lock_holder(exe: &Path) -> Result<PathBuf, String> {
+    let sibling = exe.with_file_name("aim-lock-holder");
+    let sibling_exists = sibling.is_file();
+    let chosen = if sibling_exists {
+        sibling
+    } else {
+        exe.to_path_buf()
+    };
+    std::fs::canonicalize(&chosen).map_err(|e| {
+        format!(
+            "stage=lock-holder path={} (sibling aim-lock-holder exists: {sibling_exists}) {}: {e}",
+            chosen.display(),
+            context(exe)
+        )
+    })
+}
+
 fn start_watcher(init: ProcessIdentity) -> Result<(), String> {
-    let mut command =
-        std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    let exe = std::env::current_exe().map_err(|e| format!("stage=current-exe: {e}"))?;
+    let args = [
+        "--pidns-watch".to_string(),
+        init.host_pid.to_string(),
+        init.start_seconds.to_string(),
+        init.start_microseconds.to_string(),
+    ];
+    let mut command = std::process::Command::new(&exe);
     command
-        .arg("--pidns-watch")
-        .arg(init.host_pid.to_string())
-        .arg(init.start_seconds.to_string())
-        .arg(init.start_microseconds.to_string())
+        .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped());
+    // Stderr stays inherited so the child's own diagnostic is visible.
     let mut child = aim_storage::inherited::stdio_only(&mut command)
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            format!(
+                "stage=spawn-watcher {}: args={args:?}: {e}",
+                context(&exe)
+            )
+        })?;
     // Reap the intermediate helper before the guest can wait for children.
     // The watcher itself belongs to launchd, outside the guest namespace.
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let mut ready = [0];
+    let status = child.wait().map_err(|e| {
+        format!(
+            "stage=wait-watcher pid={} {}: {e}",
+            child.id(),
+            context(&exe)
+        )
+    })?;
+    let mut ready = Vec::new();
     child
         .stdout
         .take()
         .unwrap()
-        .read_exact(&mut ready)
-        .map_err(|e| e.to_string())?;
+        .read_to_end(&mut ready)
+        .map_err(|e| {
+            format!(
+                "stage=read-watcher-stdout pid={} status={status:?} {}: {e}",
+                child.id(),
+                context(&exe)
+            )
+        })?;
     if !status.success() || ready != [1] {
-        return Err("pid namespace watcher did not start".into());
+        return Err(format!(
+            "stage=watcher-startup pid={} status={status:?} ready_bytes={ready:?} (spawn succeeded; the child did not write the ready byte before exit) args={args:?} {}",
+            child.id(),
+            context(&exe)
+        ));
     }
     Ok(())
 }
@@ -154,16 +208,21 @@ pub fn watch(init: ProcessIdentity) -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("{PRIVATE}{}", init.host_pid));
     watch_table(&dir, init, || {
         let process = ProcessIdentity::running(me())?;
+        let exe = std::env::current_exe()?;
         let controller =
             aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
                 endpoint: format!(
                     "dev.aim.posix.{}.{}.{}",
                     process.host_pid, process.start_seconds, process.start_microseconds
                 ),
-                holder: std::fs::canonicalize(
-                    std::env::current_exe()?.with_file_name("aim-lock-holder"),
-                )?,
+                holder: lock_holder(&exe).map_err(io::Error::other)?,
                 startup_timeout: Duration::from_secs(5),
+            })
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "stage=posix-controller {}: {e}",
+                    context(&exe)
+                ))
             })?;
         controller.bind_standalone(&dir, init)?;
         controller
@@ -210,18 +269,18 @@ fn report_ready() -> io::Result<()> {
 /// A kqueue with `init`'s exit registered, once `init` is known to run.
 /// NOTE_EXIT survives exec and PID reuse.
 fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
-    let kq = unsafe { libc::kqueue() };
+    let kq = unsafe { crate::hostlibc::kqueue() };
     if kq < 0 {
         return Err(io::Error::last_os_error());
     }
     let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    let mut event: crate::hostlibc::kevent = unsafe { std::mem::zeroed() };
     event.ident = init.host_pid as usize;
-    event.filter = libc::EVFILT_PROC;
-    event.flags = libc::EV_ADD | libc::EV_ONESHOT;
-    event.fflags = libc::NOTE_EXIT;
+    event.filter = crate::hostlibc::EVFILT_PROC;
+    event.flags = crate::hostlibc::EV_ADD | crate::hostlibc::EV_ONESHOT;
+    event.fflags = crate::hostlibc::NOTE_EXIT;
     if unsafe {
-        libc::kevent(
+        crate::hostlibc::kevent(
             kq.as_raw_fd(),
             &event,
             1,
@@ -240,10 +299,10 @@ fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
 }
 
 fn wait_exit(kq: &OwnedFd) -> io::Result<()> {
-    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    let mut event: crate::hostlibc::kevent = unsafe { std::mem::zeroed() };
     loop {
         match unsafe {
-            libc::kevent(
+            crate::hostlibc::kevent(
                 kq.as_raw_fd(),
                 std::ptr::null(),
                 0,
@@ -400,7 +459,7 @@ fn kill_members(directory: &std::fs::File, init: i32) -> io::Result<()> {
     loop {
         let alive: Vec<i32> = table_members_info(directory)?
             .into_iter()
-            .filter(|(p, info)| *p != init && info.pbi_status != libc::SZOMB)
+            .filter(|(p, info)| *p != init && info.pbi_status != crate::hostlibc::SZOMB)
             .map(|(p, _)| p)
             .collect();
         if alive.is_empty() {
@@ -426,20 +485,20 @@ fn kill_members(directory: &std::fs::File, init: i32) -> io::Result<()> {
 /// within 10 s.
 fn wait_exits(pids: &[i32]) -> bool {
     // SAFETY: a kqueue of our own, closed below.
-    let kq = unsafe { libc::kqueue() };
+    let kq = unsafe { crate::hostlibc::kqueue() };
     if kq < 0 {
         return false;
     }
     let mut left = 0;
     for &p in pids {
         // SAFETY: an all-zero kevent is valid.
-        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        let mut ev: crate::hostlibc::kevent = unsafe { std::mem::zeroed() };
         ev.ident = p as usize;
-        ev.filter = libc::EVFILT_PROC;
-        ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
-        ev.fflags = libc::NOTE_EXIT;
+        ev.filter = crate::hostlibc::EVFILT_PROC;
+        ev.flags = crate::hostlibc::EV_ADD | crate::hostlibc::EV_ONESHOT;
+        ev.fflags = crate::hostlibc::NOTE_EXIT;
         // SAFETY: registering one event; a process already gone is ESRCH.
-        if unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } == 0 {
+        if unsafe { crate::hostlibc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } == 0 {
             left += 1;
         }
     }
@@ -453,9 +512,9 @@ fn wait_exits(pids: &[i32]) -> bool {
             tv_nsec: t.subsec_nanos() as libc::c_long,
         };
         // SAFETY: an all-zero kevent is valid.
-        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        let mut ev: crate::hostlibc::kevent = unsafe { std::mem::zeroed() };
         // SAFETY: waiting for one event into our buffer.
-        match unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut ev, 1, &ts) } {
+        match unsafe { crate::hostlibc::kevent(kq, std::ptr::null(), 0, &mut ev, 1, &ts) } {
             n if n > 0 => left -= 1,
             n if n < 0 && crate::errno::last() == libc::EINTR => {}
             _ => break,
@@ -467,14 +526,14 @@ fn wait_exits(pids: &[i32]) -> bool {
 }
 
 /// Whether the table's entry for `pid` names the running process `info`.
-fn entry_names(dir: &std::path::Path, pid: i32, info: &libc::proc_bsdinfo) -> bool {
+fn entry_names(dir: &std::path::Path, pid: i32, info: &crate::hostlibc::proc_bsdinfo) -> bool {
     std::fs::symlink_metadata(dir.join(pid.to_string()))
         .and_then(|m| m.modified())
         .is_ok_and(|written| written_after_start(written, info))
 }
 
 /// Whether an entry `written` then names the running process `info`.
-fn written_after_start(written: SystemTime, info: &libc::proc_bsdinfo) -> bool {
+fn written_after_start(written: SystemTime, info: &crate::hostlibc::proc_bsdinfo) -> bool {
     let started = SystemTime::UNIX_EPOCH
         + Duration::from_secs(info.pbi_start_tvsec)
         + Duration::from_micros(info.pbi_start_tvusec);
@@ -483,10 +542,10 @@ fn written_after_start(written: SystemTime, info: &libc::proc_bsdinfo) -> bool {
 
 /// The members with their host process information: this process and the
 /// live processes of the table. None without a table.
-fn members_info() -> Option<Vec<(i32, libc::proc_bsdinfo)>> {
+fn members_info() -> Option<Vec<(i32, crate::hostlibc::proc_bsdinfo)>> {
     let dir = super::cred::by_pid_dir()?;
     let me = me();
-    let mut v: Vec<(i32, libc::proc_bsdinfo)> = std::fs::read_dir(dir)
+    let mut v: Vec<(i32, crate::hostlibc::proc_bsdinfo)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
@@ -501,7 +560,7 @@ fn members_info() -> Option<Vec<(i32, libc::proc_bsdinfo)>> {
 
 /// The live processes the entries of the table `directory` name, read
 /// through its descriptor rather than its path.
-fn table_members_info(directory: &std::fs::File) -> io::Result<Vec<(i32, libc::proc_bsdinfo)>> {
+fn table_members_info(directory: &std::fs::File) -> io::Result<Vec<(i32, crate::hostlibc::proc_bsdinfo)>> {
     let mut members = Vec::new();
     for name in directory_names(directory)? {
         let Some(pid) = name.to_str().ok().and_then(|n| n.parse::<i32>().ok()) else {
@@ -558,10 +617,10 @@ fn directory_names(directory: &std::fs::File) -> io::Result<Vec<std::ffi::CStrin
     let mut names = Vec::new();
     let result = loop {
         // SAFETY: as above; errno tells the end from an error.
-        unsafe { *libc::__error() = 0 };
+        unsafe { *crate::hostlibc::__error() = 0 };
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
-            let errno = unsafe { *libc::__error() };
+            let errno = unsafe { *crate::hostlibc::__error() };
             break if errno == 0 {
                 Ok(())
             } else {
@@ -618,6 +677,18 @@ fn pid_ready() -> Result<bool, i64> {
 /// Resolve a guest identifier without ever treating Darwin PID 1 as Android init.
 pub fn host_pid(guest: i32) -> Result<i32, i64> {
     if guest == 1 {
+        if shared_table().is_some() {
+            return match assigned_host(1) {
+                Ok(Some(host)) => Ok(host),
+                Ok(None) => Err(-(ESRCH as i64)),
+                Err(error) => Err(error),
+            };
+        }
+        if let Some(host) = private_init_host() {
+            if process_alive(host) {
+                return Ok(host);
+            }
+        }
         let Some(init) = init_registration()? else {
             return Err(-(ESRCH as i64));
         };
@@ -626,6 +697,10 @@ pub fn host_pid(guest: i32) -> Result<i32, i64> {
         }
         return Ok(init.process.host_pid);
     }
+    match assigned_host(guest)? {
+        Some(host) => return Ok(host),
+        None => {}
+    }
     if contains(guest) {
         Ok(guest)
     } else {
@@ -633,6 +708,9 @@ pub fn host_pid(guest: i32) -> Result<i32, i64> {
     }
 }
 pub fn is_namespace_init(host: i32) -> Result<bool, i64> {
+    if shared_table().is_some() {
+        return Ok(assigned_guest(host)? == Some(1));
+    }
     Ok(is_private_init(host)
         || pid_ready()? && init_registration()?.is_some_and(|init| init.process.host_pid == host))
 }
@@ -664,28 +742,402 @@ pub fn init_signal_allowed(host: i32, signal: i32) -> Result<bool, i64> {
 }
 
 pub fn syscall_pid(pid: i32) -> Result<i32, i64> {
-    if pid == 1 { host_pid(pid) } else { Ok(pid) }
+    if pid == 1 {
+        return host_pid(pid);
+    }
+    match assigned_host(pid)? {
+        Some(host) => Ok(host),
+        None => Ok(pid),
+    }
 }
 
 pub fn guest_pid(host: i32) -> Result<i32, i64> {
-    Ok(
-        if pid_ready()? && init_registration()?.is_some_and(|init| init.process.host_pid == host) {
-            1
+    if host <= 0 {
+        return Ok(0);
+    }
+    if host == me() {
+        return cached_self(host);
+    }
+    guest_pid_of(host)
+}
+
+/// The pid `clone`/`fork` returns for host process `host`, and the pid that
+/// process observes from `getpid` once it is the main thread of its own group.
+pub fn clone_child_pid(host: i32) -> i32 {
+    guest_pid(host).unwrap_or(host)
+}
+
+fn guest_pid_of(host: i32) -> Result<i32, i64> {
+    // A shared binder map wins over the private table. Each linux-run still
+    // owns `aim-pidns-<its host pid>` for its identity and posix owner, and
+    // that name would otherwise make every member pid 1.
+    if shared_table().is_some() {
+        return match assigned_guest(host)? {
+            Some(guest) => Ok(guest),
+            None => Ok(host),
+        };
+    }
+    if private_init_host() == Some(host) {
+        return Ok(1);
+    }
+    if pid_ready()? && init_registration()?.is_some_and(|init| init.process.host_pid == host) {
+        return Ok(1);
+    }
+    match assigned_guest(host)? {
+        Some(guest) => Ok(guest),
+        None => Ok(host),
+    }
+}
+
+fn cached_self(host: i32) -> Result<i32, i64> {
+    static OWN: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    if let Some(id) = OWN.get() {
+        return Ok(*id);
+    }
+    // A fork child restores its table after the first thread exists. Do not
+    // remember the host pid from that earlier moment.
+    if super::cred::by_pid_dir().is_none() {
+        return Ok(host);
+    }
+    let id = guest_pid_of(host)?;
+    let _ = OWN.set(id);
+    Ok(id)
+}
+
+/// Host pid of this process's private namespace, from the table directory
+/// `aim-pidns-<pid>` ([`new_table`]). Never Darwin PID 1.
+fn private_init_host() -> Option<i32> {
+    let dir = super::cred::by_pid_dir()?;
+    let name = dir.file_name().and_then(|n| n.to_str())?;
+    let host = name.strip_prefix(PRIVATE)?.parse().ok()?;
+    (host > 1).then_some(host)
+}
+
+fn process_alive(host: i32) -> bool {
+    if bsd_info(host).is_some() {
+        return true;
+    }
+    // SAFETY: a process-existence probe. Linux test hosts have no proc_pidinfo.
+    unsafe { libc::kill(host, 0) == 0 }
+}
+
+/// Guest pids stay below the task-id range (`tids::FIRST`). A live member's
+/// host pid is never used as a guest pid, so translating twice is the same
+/// as translating once.
+const GUEST_PID_LAST: i32 = 100000;
+
+struct MapLock(std::fs::File);
+impl MapLock {
+    fn acquire(table: &Path) -> Result<Self, i64> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(table.join("pid-map.lock"))
+            .map_err(io_errno)?;
+        // SAFETY: the lock file is ours.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } < 0 {
+            return Err(-(crate::errno::last() as i64));
+        }
+        Ok(Self(file))
+    }
+}
+impl Drop for MapLock {
+    fn drop(&mut self) {
+        // SAFETY: the lock file is ours.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn io_errno(error: std::io::Error) -> i64 {
+    -(crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
+}
+
+fn parse_triplet(text: &str) -> Option<(i32, u64, u64)> {
+    let mut parts = text.trim().split('\t');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+fn stamp(host: i32) -> (u64, u64) {
+    match ProcessIdentity::running(host) {
+        Ok(id) => (id.start_seconds, id.start_microseconds),
+        Err(_) => (0, 0),
+    }
+}
+
+fn same_process(host: i32, seconds: u64, microseconds: u64) -> bool {
+    match ProcessIdentity::running(host) {
+        Ok(id) => id.start_seconds == seconds && id.start_microseconds == microseconds,
+        Err(_) => seconds == 0 && microseconds == 0 && process_alive(host),
+    }
+}
+
+fn write_atomic(path: &Path, text: &str) -> Result<(), i64> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(io_errno)?;
+    std::fs::rename(&tmp, path).map_err(io_errno)?;
+    Ok(())
+}
+
+/// `by-pid/shared-pidns` names the pid map of the binder these processes
+/// share. The private table stays the identity directory.
+const SHARED_LINK: &str = "shared-pidns";
+
+fn shared_table() -> Option<std::path::PathBuf> {
+    let by_pid = super::cred::by_pid_dir()?;
+    let text = std::fs::read_to_string(by_pid.join(SHARED_LINK)).ok()?;
+    let path = std::path::PathBuf::from(text.trim());
+    path.is_dir().then_some(path)
+}
+
+fn map_table() -> Option<std::path::PathBuf> {
+    shared_table().or_else(|| super::cred::by_pid_dir().cloned())
+}
+
+fn binder_table(name: &str) -> Result<std::path::PathBuf, String> {
+    if name.is_empty() || name.len() > 200 {
+        return Err("binder pid namespace: empty name".into());
+    }
+    let mut safe = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            safe.push(c);
         } else {
-            host
-        },
-    )
+            safe.push('_');
+        }
+    }
+    if safe.is_empty() || safe == "." || safe == ".." || safe.contains("..") {
+        return Err("binder pid namespace: empty name".into());
+    }
+    let dir = std::env::temp_dir().join("aim-binder-pidns").join(safe);
+    std::fs::create_dir_all(&dir).map_err(|error| format!("binder pid namespace: {error}"))?;
+    Ok(dir)
+}
+
+fn publish_shared(table: &Path) -> Result<(), String> {
+    let by_pid = super::cred::by_pid_dir().ok_or_else(|| "pid namespace: no table".to_string())?;
+    let text = format!("{}\n", table.display());
+    let path = by_pid.join(SHARED_LINK);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str()) {
+        return Ok(());
+    }
+    let tmp = by_pid.join(format!("{SHARED_LINK}.tmp"));
+    std::fs::write(&tmp, &text).map_err(|error| format!("binder pid namespace: {error}"))?;
+    std::fs::rename(&tmp, &path).map_err(|error| format!("binder pid namespace: {error}"))?;
+    Ok(())
+}
+
+/// Join the pid map of binder `name`. The first process to enter it is
+/// guest pid 1. A later process, including one that execs into a table
+/// that already points here, takes the next guest pid from that map.
+pub fn join_binder_namespace(name: &str) -> Result<(), String> {
+    let table = binder_table(name)?;
+    publish_shared(&table)?;
+    assign_guest_pid(me()).map_err(|errno| format!("pid namespace: errno {}", -errno))?;
+    Ok(())
+}
+
+/// A process that entered an existing table (`--by-pid`, exec) takes its
+/// guest pid from the map that table already shares. A private table with
+/// no shared map stays pid 1.
+pub fn adopt_shared_namespace() -> Result<(), String> {
+    if shared_table().is_none() {
+        return Ok(());
+    }
+    assign_guest_pid(me()).map_err(|errno| format!("pid namespace: errno {}", -errno))?;
+    Ok(())
+}
+
+fn assigned_guest(host: i32) -> Result<Option<i32>, i64> {
+    let Some(table) = map_table() else {
+        return Ok(None);
+    };
+    let path = table.join("pid-guest").join(host.to_string());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_errno(error)),
+    };
+    let Some((guest, seconds, microseconds)) = parse_triplet(&text) else {
+        return Ok(None);
+    };
+    if same_process(host, seconds, microseconds) {
+        return Ok(Some(guest));
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(table.join("pid-host").join(guest.to_string()));
+    Ok(None)
+}
+
+fn assigned_host(guest: i32) -> Result<Option<i32>, i64> {
+    let Some(table) = map_table() else {
+        return Ok(None);
+    };
+    let path = table.join("pid-host").join(guest.to_string());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_errno(error)),
+    };
+    let Some((host, seconds, microseconds)) = parse_triplet(&text) else {
+        return Ok(None);
+    };
+    if same_process(host, seconds, microseconds) {
+        return Ok(Some(host));
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(table.join("pid-guest").join(host.to_string()));
+    Err(-(ESRCH as i64))
+}
+
+fn alloc_guest_id(table: &Path, host: i32) -> Result<i32, i64> {
+    let next_path = table.join("pid-next");
+    let mut next = std::fs::read_to_string(&next_path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(2);
+    if next < 2 {
+        next = 2;
+    }
+    let host_dir = table.join("pid-host");
+    while next < GUEST_PID_LAST
+        && (next == host
+            || next == 1
+            || contains(next)
+            || host_dir.join(next.to_string()).exists())
+    {
+        next += 1;
+    }
+    if next >= GUEST_PID_LAST {
+        return Err(-(crate::errno::EAGAIN as i64));
+    }
+    std::fs::write(&next_path, format!("{}\n", next + 1)).map_err(io_errno)?;
+    Ok(next)
+}
+
+/// Record host process `host` in this namespace's pid translation. The
+/// namespace init is 1. Every other member receives a guest pid that is not
+/// its host pid. Without a table the host pid is already the guest pid.
+fn write_assignment(table: &Path, host: i32, guest: i32) -> Result<i32, i64> {
+    let (seconds, microseconds) = stamp(host);
+    std::fs::create_dir_all(table.join("pid-guest")).map_err(io_errno)?;
+    std::fs::create_dir_all(table.join("pid-host")).map_err(io_errno)?;
+    let host_path = table.join("pid-host").join(guest.to_string());
+    let guest_path = table.join("pid-guest").join(host.to_string());
+    write_atomic(
+        &host_path,
+        &format!("{host}\t{seconds}\t{microseconds}\n"),
+    )?;
+    if let Err(error) = write_atomic(
+        &guest_path,
+        &format!("{guest}\t{seconds}\t{microseconds}\n"),
+    ) {
+        let _ = std::fs::remove_file(&host_path);
+        return Err(error);
+    }
+    Ok(guest)
+}
+
+pub fn assign_guest_pid(host: i32) -> Result<i32, i64> {
+    if host <= 0 {
+        return Err(-(crate::errno::EINVAL as i64));
+    }
+    let Some(table) = map_table() else {
+        return Ok(host);
+    };
+    if let Some(guest) = assigned_guest(host)? {
+        return Ok(guest);
+    }
+    // A private namespace's init is pid 1 without a map file. A shared
+    // binder map records pid 1 explicitly, so a later member of its own
+    // private table is not init of the shared map.
+    let shared = shared_table().is_some();
+    if !shared && is_namespace_init(host)? {
+        return Ok(1);
+    }
+    let _lock = MapLock::acquire(&table)?;
+    if let Some(guest) = assigned_guest(host)? {
+        return Ok(guest);
+    }
+    if shared {
+        // `pid-init` stays after pid 1 exits, so a later member does not
+        // become pid 1. Linux does not reuse pid 1 either.
+        let claim = std::fs::read_to_string(table.join("pid-init"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        let init = match assigned_host(1) {
+            Ok(recorded) => recorded,
+            Err(error) if error == -(ESRCH as i64) => None,
+            Err(error) => return Err(error),
+        };
+        if init.is_none() && claim.is_none_or(|claimed| claimed == host) {
+            if claim.is_none() {
+                std::fs::write(table.join("pid-init"), format!("{host}\n")).map_err(io_errno)?;
+            }
+            return write_assignment(&table, host, 1);
+        }
+    } else if is_namespace_init(host)? {
+        return Ok(1);
+    }
+    let guest = alloc_guest_id(&table, host)?;
+    write_assignment(&table, host, guest)
+}
+
+/// Drop the translation for host process `host`. A clone that never became
+/// ready does not keep a guest pid.
+pub fn release_guest_pid(host: i32) -> Result<(), i64> {
+    let Some(table) = map_table() else {
+        return Ok(());
+    };
+    let _lock = MapLock::acquire(&table)?;
+    let guest_path = table.join("pid-guest").join(host.to_string());
+    if let Ok(text) = std::fs::read_to_string(&guest_path) {
+        if let Some((guest, _, _)) = parse_triplet(&text) {
+            let _ = std::fs::remove_file(table.join("pid-host").join(guest.to_string()));
+        }
+    }
+    let _ = std::fs::remove_file(&guest_path);
+    Ok(())
 }
 
 /// The pids of the members, in order. None without a table.
 pub fn members() -> Option<Vec<i32>> {
+    if shared_table().is_some() {
+        return shared_hosts();
+    }
     Some(members_info()?.into_iter().map(|m| m.0).collect())
+}
+
+fn shared_hosts() -> Option<Vec<i32>> {
+    let table = shared_table()?;
+    let mut hosts = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(table.join("pid-guest")) {
+        for entry in entries.flatten() {
+            let Some(host) = entry.file_name().to_str().and_then(|name| name.parse().ok()) else {
+                continue;
+            };
+            if shared_member(host) && process_alive(host) {
+                hosts.push(host);
+            }
+        }
+    }
+    if !hosts.contains(&me()) {
+        hosts.push(me());
+    }
+    Some(hosts)
 }
 
 /// Whether host process `pid` is in the namespace (without one, whether it
 /// exists).
 pub fn contains(pid: i32) -> bool {
     if pid == me() {
+        return true;
+    }
+    if shared_member(pid) {
         return true;
     }
     let dir = super::cred::by_pid_dir();
@@ -695,9 +1147,14 @@ pub fn contains(pid: i32) -> bool {
         })
 }
 
+/// Host `pid` has a live translation in the binder pid map this process joined.
+pub fn shared_member(pid: i32) -> bool {
+    shared_table().is_some() && matches!(assigned_guest(pid), Ok(Some(guest)) if guest > 0)
+}
+
 /// Whether host process `pid` exists and has not exited.
 pub fn running(pid: i32) -> bool {
-    bsd_info(pid).is_some_and(|i| i.pbi_status != libc::SZOMB)
+    bsd_info(pid).is_some_and(|i| i.pbi_status != crate::hostlibc::SZOMB)
 }
 
 /// Whether host process `pid` has exited or is exiting, and is not reaped.
@@ -705,7 +1162,7 @@ pub fn ending(pid: i32) -> bool {
     // <sys/proc_info.h>: the process is working its way in exit().
     const PROC_FLAG_INEXIT: u32 = 4;
     bsd_info(pid)
-        .is_some_and(|i| i.pbi_status == libc::SZOMB || i.pbi_flags & PROC_FLAG_INEXIT != 0)
+        .is_some_and(|i| i.pbi_status == crate::hostlibc::SZOMB || i.pbi_flags & PROC_FLAG_INEXIT != 0)
 }
 
 /// Whether host process `pid` is a child of this one (zombies too).
@@ -853,10 +1310,7 @@ fn brought_in(id: i32) -> bool {
 #[cfg(test)]
 mod registration_tests {
     use super::*;
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
+    use std::process::Command;
     struct Child(std::process::Child);
     impl Drop for Child {
         fn drop(&mut self) {
@@ -1218,6 +1672,7 @@ mod registration_tests {
             .unwrap()
             .activate_pid_mapping(&root)
             .unwrap();
+        use std::{io::Write, process::Stdio};
         let mut child = Child(
             Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -1242,5 +1697,309 @@ mod registration_tests {
         assert!(child.0.wait().unwrap().success());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(runtime).unwrap();
+    }
+
+    /// The process that execs as init is guest pid 1, and clone's return
+    /// value is the distinct guest pid the child observes.
+    #[test]
+    fn init_is_guest_pid_one_and_fork_returns_the_child_guest_pid() {
+        use std::{io::Read, process::Stdio};
+        let mut child = Child(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sys::pidns::registration_tests::init_pid_one_probe",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdout = child.0.stdout.take().unwrap();
+        let mut stderr = child.0.stderr.take().unwrap();
+        let status = child.0.wait().unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        stdout.read_to_string(&mut out).unwrap();
+        stderr.read_to_string(&mut err).unwrap();
+        assert!(status.success(), "init probe failed\n{out}{err}");
+    }
+
+    #[test]
+    #[ignore = "spawned by init_is_guest_pid_one_and_fork_returns_the_child_guest_pid"]
+    fn init_pid_one_probe() {
+        use std::{
+            io::{Read, Write},
+            process::Stdio,
+        };
+        let host = unsafe { libc::getpid() };
+        let table = std::env::temp_dir().join(format!("{PRIVATE}{host}"));
+        let _cleanup = DirGuard(table.clone());
+        std::fs::create_dir_all(&table).unwrap();
+        super::super::cred::init(
+            super::super::cred::Identity::default(),
+            Some(table.clone()),
+        );
+        assert_eq!(super::super::process::guest_getpid(), 1);
+        assert_eq!(super::super::process::guest_tid(), 1);
+        assert_eq!(host_pid(1).unwrap(), host);
+        assert_ne!(host_pid(1).unwrap(), 1);
+        assert!(!contains(1), "Darwin PID 1 must not become a host-roster member");
+        assert_eq!(syscall_pid(1).unwrap(), host);
+        assert_eq!(guest_pid(host).unwrap(), 1);
+
+        let mut grand = Child(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sys::pidns::registration_tests::child_guest_pid_probe",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let grandchild = grand.0.id() as i32;
+        let mut stdout = grand.0.stdout.take().unwrap();
+        let mut stderr = grand.0.stderr.take().unwrap();
+        let mut input = grand.0.stdin.take().unwrap();
+        writeln!(input, "{}", table.display()).unwrap();
+        let guest = assign_guest_pid(grandchild).unwrap();
+        assert_ne!(guest, grandchild, "clone must not return the host pid");
+        assert_ne!(guest, 1);
+        assert_eq!(clone_child_pid(grandchild), guest);
+        assert_eq!(syscall_pid(guest).unwrap(), grandchild);
+        assert_eq!(guest_pid(grandchild).unwrap(), guest);
+        writeln!(input, "go").unwrap();
+        drop(input);
+        let status = grand.0.wait().unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        stdout.read_to_string(&mut out).unwrap();
+        stderr.read_to_string(&mut err).unwrap();
+        assert!(status.success(), "child probe failed\n{out}{err}");
+        let observed = std::fs::read_to_string(table.join("child-observed")).unwrap();
+        assert_eq!(observed.trim(), format!("{guest} {guest}"));
+    }
+
+    #[test]
+    #[ignore = "spawned by init_pid_one_probe"]
+    fn child_guest_pid_probe() {
+        use std::io::BufRead;
+        let mut table = String::new();
+        std::io::stdin().read_line(&mut table).unwrap();
+        let mut go = String::new();
+        std::io::stdin().read_line(&mut go).unwrap();
+        assert_eq!(go.trim(), "go");
+        super::super::cred::init(
+            super::super::cred::Identity::default(),
+            Some(std::path::PathBuf::from(table.trim())),
+        );
+        let pid = super::super::process::guest_getpid();
+        let tid = super::super::process::guest_tid();
+        assert_eq!(pid, tid, "gettid of the main thread is the guest pid");
+        assert_ne!(pid, unsafe { libc::getpid() } as i64);
+        let parent = unsafe { libc::getppid() };
+        let ppid = super::super::process::getppid();
+        if contains(parent) {
+            assert_eq!(ppid, 1, "a child of init observes getppid 1");
+        } else {
+            assert_eq!(ppid, 0, "a parent the roster cannot see is 0");
+        }
+        std::fs::write(
+            std::path::PathBuf::from(table.trim()).join("child-observed"),
+            format!("{pid} {tid}\n"),
+        )
+        .unwrap();
+    }
+
+    /// A lone private table is pid 1. Two processes that join one map are
+    /// not: the first stays pid 1, and a later process observes a different
+    /// guest pid. A child of that first process observes getppid 1.
+    #[test]
+    fn two_members_of_one_table_are_not_both_pid_one() {
+        use std::{io::Read, process::Stdio};
+        let mut child = Child(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sys::pidns::registration_tests::shared_init_probe",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut stdout = child.0.stdout.take().unwrap();
+        let mut stderr = child.0.stderr.take().unwrap();
+        let status = child.0.wait().unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        stdout.read_to_string(&mut out).unwrap();
+        stderr.read_to_string(&mut err).unwrap();
+        assert!(status.success(), "shared init probe failed\n{out}{err}");
+    }
+
+    #[test]
+    #[ignore = "spawned by two_members_of_one_table_are_not_both_pid_one"]
+    fn shared_init_probe() {
+        use std::{io::Write, process::Stdio};
+        let host = unsafe { libc::getpid() };
+        let table = std::env::temp_dir().join(format!("{PRIVATE}{host}"));
+        let _cleanup = DirGuard(table.clone());
+        std::fs::create_dir_all(&table).unwrap();
+        super::super::cred::init(
+            super::super::cred::Identity::default(),
+            Some(table.clone()),
+        );
+        assert!(is_private_init(host));
+        assert_eq!(
+            super::super::process::guest_getpid(),
+            1,
+            "a lone private table is pid 1"
+        );
+        assert_eq!(super::super::process::guest_tid(), 1);
+        let name = format!("aim.shared.{host}");
+        let shared = std::env::temp_dir().join("aim-binder-pidns").join(&name);
+        let _shared_cleanup = DirGuard(shared);
+        join_binder_namespace(&name).unwrap();
+        assert_eq!(
+            super::super::process::guest_getpid(),
+            1,
+            "the first member of a shared map is pid 1"
+        );
+        assert_eq!(host_pid(1).unwrap(), host);
+        assert_ne!(host_pid(1).unwrap(), 1);
+
+        let observed = table.join("member-observed");
+        let mut member = Child(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sys::pidns::registration_tests::shared_member_probe",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let member_host = member.0.id() as i32;
+        let mut member_out = member.0.stdout.take().unwrap();
+        let mut member_err = member.0.stderr.take().unwrap();
+        let mut member_in = member.0.stdin.take().unwrap();
+        writeln!(member_in, "{name}").unwrap();
+        writeln!(member_in, "{}", table.display()).unwrap();
+        drop(member_in);
+        let member_status = member.0.wait().unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        member_out.read_to_string(&mut out).unwrap();
+        member_err.read_to_string(&mut err).unwrap();
+        assert!(member_status.success(), "shared member probe failed\n{out}{err}");
+        let member_guest: i32 = std::fs::read_to_string(&observed)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(member_guest, 1, "a later member is not pid 1");
+        assert_ne!(member_guest, member_host);
+        assert_ne!(member_guest, host);
+        assert_eq!(guest_pid(member_host).unwrap(), member_guest);
+        assert_eq!(syscall_pid(member_guest).unwrap(), member_host);
+
+        let mut grand = Child(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sys::pidns::registration_tests::child_guest_pid_probe",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let grandchild = grand.0.id() as i32;
+        let mut grand_out = grand.0.stdout.take().unwrap();
+        let mut grand_err = grand.0.stderr.take().unwrap();
+        let mut grand_in = grand.0.stdin.take().unwrap();
+        writeln!(grand_in, "{}", table.display()).unwrap();
+        let guest = assign_guest_pid(grandchild).unwrap();
+        assert_ne!(guest, 1);
+        assert_ne!(guest, grandchild);
+        assert_ne!(guest, member_guest);
+        assert_eq!(clone_child_pid(grandchild), guest);
+        writeln!(grand_in, "go").unwrap();
+        drop(grand_in);
+        let grand_status = grand.0.wait().unwrap();
+        out.clear();
+        err.clear();
+        grand_out.read_to_string(&mut out).unwrap();
+        grand_err.read_to_string(&mut err).unwrap();
+        assert!(grand_status.success(), "child of shared init failed\n{out}{err}");
+        let child_observed = std::fs::read_to_string(table.join("child-observed")).unwrap();
+        assert_eq!(child_observed.trim(), format!("{guest} {guest}"));
+    }
+
+    #[test]
+    #[ignore = "spawned by shared_init_probe"]
+    fn shared_member_probe() {
+        use std::io::BufRead;
+        let mut name = String::new();
+        std::io::stdin().read_line(&mut name).unwrap();
+        let mut report = String::new();
+        std::io::stdin().read_line(&mut report).unwrap();
+        let host = unsafe { libc::getpid() };
+        let own = std::env::temp_dir().join(format!("{PRIVATE}{host}"));
+        let _cleanup = DirGuard(own.clone());
+        std::fs::create_dir_all(&own).unwrap();
+        super::super::cred::init(
+            super::super::cred::Identity::default(),
+            Some(own),
+        );
+        assert!(
+            is_private_init(host),
+            "this process's own table would make it pid 1"
+        );
+        join_binder_namespace(name.trim()).unwrap();
+        let pid = super::super::process::guest_getpid();
+        let tid = super::super::process::guest_tid();
+        assert_eq!(pid, tid);
+        assert_ne!(pid, 1, "a later member of the shared map is not pid 1");
+        assert_ne!(pid, host as i64);
+        let parent = unsafe { libc::getppid() };
+        assert!(
+            contains(parent),
+            "the first member is in the shared map"
+        );
+        assert_eq!(
+            super::super::process::getppid(),
+            1,
+            "getppid is 1 when the parent is that init"
+        );
+        std::fs::write(
+            std::path::PathBuf::from(report.trim()).join("member-observed"),
+            format!("{pid}\n"),
+        )
+        .unwrap();
+    }
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

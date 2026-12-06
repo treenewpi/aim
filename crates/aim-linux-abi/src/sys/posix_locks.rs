@@ -231,7 +231,8 @@ impl Client {
                 if reply.guest_pid < 0 {
                     return Err(71);
                 }
-                output.pid = reply.guest_pid;
+                output.pid =
+                    super::pidns::guest_pid(reply.guest_pid).unwrap_or(reply.guest_pid);
             }
         }
         Ok(output)

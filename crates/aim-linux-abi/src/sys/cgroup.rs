@@ -330,16 +330,16 @@ fn may_write(id: &super::cred::Identity, stat: &libc::stat) -> bool {
 
 /// `cgroup_procs_write_start` and `__cgroup1_procs_write`: the task `text`
 /// names (0 for the caller) moves to the group, alone or with its thread
-/// group.
+/// group. A positive id is a guest pid or tid, the same translation `kill`
+/// and `wait` use. An id that is not in the namespace stays `ESRCH`.
 fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
     let id: i32 = text.trim().parse().map_err(|_| EINVAL)?;
     let procs = open.file == File::Procs;
     let tid = match id {
         0 if procs => me(),
         0 => super::thread::gettid() as i32,
-        1 => super::pidns::host_pid(1).map_err(|e| -e as Errno)?,
         id if id < 0 => return Err(ESRCH),
-        id => id,
+        id => super::pidns::syscall_pid(id).map_err(|e| -e as Errno)?,
     };
     let owner = super::thread::owner(tid);
     let start = start_of(owner).ok_or(ESRCH)?;
@@ -563,7 +563,7 @@ pub(super) fn adopt(fd: i32) -> bool {
     }
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH into a PATH_MAX buffer.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
+    if unsafe { crate::sys::fgetpath(fd, buf.as_mut_ptr()) } < 0 {
         return false;
     }
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -877,5 +877,83 @@ mod tests {
         prune(&mut m);
         assert_eq!(m.processes, vec![(me(), start, "/a".to_string())]);
         assert_eq!(m.threads, vec![(me(), start, "/live".to_string())]);
+    }
+
+    /// A pid written to `cgroup.procs` is a guest pid. The membership records
+    /// the host process that pid names. A pid with no member stays `ESRCH`.
+    #[test]
+    fn a_guest_pid_written_to_cgroup_procs_attaches_the_host_member() {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sys::cgroup::tests::guest_pid_cgroup_procs_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = child.wait().unwrap();
+        let mut out = String::new();
+        let mut err = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        assert!(status.success(), "cgroup.procs probe failed\n{out}{err}");
+    }
+
+    #[test]
+    #[ignore = "spawned by a_guest_pid_written_to_cgroup_procs_attaches_the_host_member"]
+    fn guest_pid_cgroup_procs_probe() {
+        let host = unsafe { libc::getpid() };
+        let root = std::env::temp_dir().join(format!("aim-cgroup-procs-{host}"));
+        let _cleanup = DirGuard(root.clone());
+        let table = root.join("by-pid");
+        let hierarchy = root.join("cgroup");
+        let group = hierarchy.join("system");
+        std::fs::create_dir_all(&table).unwrap();
+        std::fs::create_dir_all(&group).unwrap();
+        super::super::cred::init(
+            super::super::cred::Identity::default(),
+            Some(table),
+        );
+        let guest = super::super::pidns::assign_guest_pid(host).unwrap();
+        assert_ne!(guest, host);
+        assert_ne!(guest, 1);
+        assert_eq!(super::super::pidns::syscall_pid(guest).unwrap(), host);
+        let procs = group.join("cgroup.procs");
+        std::fs::write(&procs, b"").unwrap();
+        let open = Open::new(
+            Some(Controller::Cpu),
+            hierarchy.clone(),
+            &procs,
+            super::super::cred::current(),
+        )
+        .unwrap();
+        assert_eq!(move_task(&open, "99").unwrap_err(), ESRCH);
+        assert_eq!(move_task(&open, "-4").unwrap_err(), ESRCH);
+        move_task(&open, &guest.to_string()).unwrap();
+        let state = Membership::parse(
+            &std::fs::read_to_string(cgroup_v1::state_path(&hierarchy)).unwrap(),
+        );
+        assert!(
+            state.processes.iter().any(|(pid, _, group)| {
+                *pid == host && group == "/system"
+            }),
+            "membership recorded {state:?}, host {host} guest {guest}"
+        );
+        assert!(
+            state.processes.iter().all(|(pid, ..)| *pid != guest),
+            "membership kept the guest id {guest}: {state:?}"
+        );
+    }
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

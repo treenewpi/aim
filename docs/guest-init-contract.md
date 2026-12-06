@@ -91,7 +91,9 @@ kernfs	/proc	<runtime>/kernfs/proc
 | everything else | `<image>/...` | `root`, read-only | derived image |
 
 `<runtime>` defaults to `<data>.run`, beside the data directory and not
-in its image (docs/storage.md), and is recreated on every boot. Runtime
+in its image (docs/storage.md), and is recreated on every boot. linux-run
+refuses to start unless that directory, the writable layers, `TMPDIR`,
+and an unmapped guest root are on a case-sensitive volume. Runtime
 preparation creates `/dev/pts` as an actual directory for ancestor permission
 checks. Its numeric entries are the guest's own devpts instance (`sys/tty.rs`):
 the PTY owner numbers the guest's pairs, the lowest free index first, and
@@ -216,7 +218,10 @@ rlimit	13	40	40
   goes when a parent in the namespace reaps
   the process (until then it is a zombie there, whose uid SIGCHLD and
   `waitid` report), or when the process exits otherwise. The by-pid
-  directory is the process table for peer credentials:
+  directory is the process table for peer credentials. It stays keyed by
+  host pid. The guest pid reported for an entry is the namespace
+  translation of that host pid (the process that starts the namespace is
+  1; a forked child is the guest pid `clone` returned):
   - `SO_PEERCRED` and `SCM_CREDENTIALS` on AF_UNIX sockets must report the
     peer's guest pid, uid and gid from there (`LOCAL_PEERPID` →
     `by-pid/<pid>`).
@@ -242,8 +247,15 @@ rlimit	13	40	40
     forking process writes its child's entry before the child takes its
     state, and the child keeps that file.
   - A `linux-run` started with neither `--identity` nor `--by-pid` makes a
-    private table and is the init of that namespace: its descendants die
-    with it and the table goes.
+    private table and is pid 1 of that namespace: its descendants die with
+    it and the table goes. The private table remains that process's
+    identity directory. Processes that share one binder also join one pid
+    map: the first process on that binder is guest pid 1, and a later
+    process, including one that execs into the table already created,
+    takes the next guest pid from the same map. `getpid`, `gettid`,
+    `getppid`, `/proc`, `SO_PEERCRED`, `SCM_CREDENTIALS`, and the binder
+    service owner pid use that translation. A process with no binder and
+    no shared map stays pid 1 of its private table.
 
 ## 5. Inherited descriptors
 
@@ -327,8 +339,11 @@ its host path. The table is small and written almost only by init at boot.
 `stat`, `fstat` and `newfstatat` report the inode's attribute (its absent
 fields: uid 0, gid 0, the host permission bits); without one, the table's
 fields, then an image file's original owner and mode
-(`dev.aim.android-inode`), then uid 0 and gid 0 with the host permission
-bits. Reading an attribute costs about 15 µs on the development Mac, so
+(`dev.aim.android-inode`, or `user.aim.android-inode` where the host
+rejects the first name), then that file's `fs_config` uid and gid
+(the host permission bits stay; the record's mode is not applied),
+then uid 0 and gid 0 with the host permission bits. Reading an
+attribute costs about 15 µs on the development Mac, so
 each process keeps what it read by (dev, ino) while the inode's ctime,
 which every attribute change updates, stays the same. Two known
 requirements:
@@ -375,6 +390,15 @@ does not exist, such as init.usb.rc's `/sys/class/android_usb` on a device
 without a USB gadget, whose presence would send UsbService down the gadget
 path.
 
+`/proc/pressure/memory` is not one of those recorded values. It is the
+Linux 6.12 PSI memory file: mode 0666 root:root until init's `chown
+system system` and `chmod 0664`, one trigger per open file, and
+`poll`/`epoll` `EPOLLPRI` only when a stall event was recorded. Reads
+are zero stall averages and totals. Nothing in this guest accounts a
+memory stall, so the event is not delivered. `/proc/pressure/cpu` and
+`/proc/pressure/io` are not published. A write under
+`<runtime>/kernfs/proc/pressure/memory` does not replace the monitor.
+
 A dry run of the pinned image records 43 values (dry run, 2026-09-27):
 `/proc/sys/kernel/*` (17, for example `panic_on_oops`, `kptr_restrict`,
 `perf_event_paranoid`, `hostname`), `/proc/sys/net/*` (11), `/proc/sys/vm/*`
@@ -384,6 +408,8 @@ A dry run of the pinned image records 43 values (dry run, 2026-09-27):
 Kernel filesystems init mounts stay unmounted: `/dev/memcg` and
 `/dev/stune` (not in `cgroups.json`), configfs, tracefs, pstore, bpf,
 functionfs and binderfs. Commands on their files are logged as no-ops.
+Original `/system/bin/init` mounts binderfs with the `mount` syscall,
+which creates `binder-control` and serves `BINDER_CTL_ADD`.
 
 The cgroup v1 controllers of `cgroups.json` the layer provides (`blkio`,
 `cpu`, `cpuset`, `aim_storage::cgroup_v1`) are mounted by `SetupCgroups` as
@@ -396,7 +422,10 @@ legacy cpuset). init's `mkdir` there makes a group with its control files,
 `write` and `copy` set a control file as the kernel does (or fail as it
 does: no file can be made, the root cpuset's masks are read-only), and
 `rmdir` removes an empty group. Which group each task is in is the layer's
-(`sys/cgroup.rs`), in `<runtime>/cgroup-v1/<controller>.tasks`.
+(`sys/cgroup.rs`), in `<runtime>/cgroup-v1/<controller>.tasks`. The id
+written to `cgroup.procs` or `tasks`, and a pid named in a `/proc/<pid>`
+path, is the guest pid `getpid` reports. An id that is not in the
+namespace stays `ESRCH`.
 
 The cgroup v2 hierarchy (`Cgroups2` in `cgroups.json`) is the one
 exception: zygote aborts a fork when `createProcessGroup` cannot make
@@ -500,5 +529,18 @@ in the guest or passed by a service's `file` line.
   init would do: `critical process 'servicemanager' exited 4 times before
   boot completed`.
 - Tracked in #174.
+
+That list is the 2026-09-27 `linux-run`. It is not a trace of today's
+`/system/bin/init`. Those three calls are dispatched now, and original
+servicemanager has since reached `main` on the Mac. The 2026-11-19 macmini probe of `/system/bin/init` (commit `88f3d34`)
+captured the fd 2 `writev` of 149 bytes. It is Scudo's zero chunk
+header at tagged `0x2000081af1ed6c0` (untagged `0x81af1ed6c0`). That
+address is in the guest page after the 4 KiB `MADV_DONTNEED` at call
+2371. The syscall layer had rounded that discard up to 16 KiB and
+zeroed the live header. `MADV_DONTNEED` now discards 4 KiB guest
+pages. The check and the abort stay. The run still exited 6 before
+`property_info` and before any second-stage `mount`. The fix has not
+been measured again. `/linkerconfig` still contains `ld.config.txt`
+and is not replaced. See [boot-status.md](boot-status.md).
 
 The current state of the boot is in [boot-status.md](boot-status.md).

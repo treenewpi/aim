@@ -665,8 +665,11 @@ fn save_vfork(w: &mut Writer, pipe: Option<(i32, i32)>) {
 /// Fork the calling guest thread's process; the child's pid.
 pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Result<i32, i64> {
     let exe = super::super::exec::launch_exe().ok_or(-(libc::ENOEXEC as i64))?;
-    let mount_text =
-        crate::vfs::fork_mounts_text(setup.new_mount_namespace).map_err(|error| -(error as i64))?;
+    let mount_text = crate::vfs::fork_mounts_text(setup.new_mount_namespace).map_err(|error| {
+        let error = -(error as i64);
+        crate::diag!("[linux-abi] clone: parent mount text errno {error}");
+        error
+    })?;
     let mut w = Writer::default();
     w.u64(setup.stack);
     w.opt(setup.tls, |w, v| w.u64(v));
@@ -728,7 +731,7 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
     let writer_receipts = fdtab::fork_writer_receipts().map_err(|error| -(error as i64))?;
     let (fds, guest_receipts) = fdtab::fork_guest_snapshot().map_err(|error| -(error as i64))?;
     super::super::procfs::fork_prepare();
-    state::save_files(&mut w, &mount_text);
+    state::save_files(&mut w, &mount_text, setup.new_mount_namespace);
     let diag = crate::diag::log_fd();
     if !fds.iter().any(|(fd, ..)| *fd == diag) {
         w.retain_private(diag);
@@ -761,16 +764,25 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
         Ok(pid) => {
             if let Err(error) = crate::vfs::publish_fork_mounts(pid, &mount_text) {
                 abandon(pid, port);
-                return Err(-(error as i64));
+                let error = -(error as i64);
+                crate::diag!("[linux-abi] clone: parent publish mounts errno {error}");
+                return Err(error);
             }
             // Before the handover: the child keeps this entry.
             crate::sys::cred::note_child(pid);
             if let Err(error) = crate::sys::pty_owner::inherit_child(pid) {
                 abandon(pid, port);
+                crate::diag!("[linux-abi] clone: parent pty inherit errno {error}");
                 return Err(-(error as i64));
+            }
+            if let Err(error) = crate::sys::pidns::assign_guest_pid(pid) {
+                abandon(pid, port);
+                crate::diag!("[linux-abi] clone: parent guest pid errno {error}");
+                return Err(error);
             }
             if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
                 let error = errno::last();
+                let _ = crate::sys::pidns::release_guest_pid(pid);
                 abandon(pid, port);
                 return Err(-(error as i64));
             }
@@ -847,32 +859,66 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
         // SAFETY: dropping our receive right.
         unsafe { mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1) };
         handover_done();
-        ready.complete();
+        ready.fail(errno::EAGAIN);
     }
-    // The spawned host process is not a Linux child until its copied task
-    // state is restored. Do not publish the fork result before that boundary.
-    ready.wait();
-    Ok(pid)
+    // The spawned host process is a Linux child only after it has the copied
+    // address space and fd table and can run guest instructions. A reserved
+    // pid that never reaches that point is reaped, and clone fails.
+    commit_clone(pid, &ready)
+}
+
+/// Publish `pid` only when `ready` says the child can run. Otherwise kill
+/// and reap it and return the readiness error. The parent never observes a
+/// pid whose process has already exited.
+fn commit_clone(pid: i32, ready: &HandoverReady) -> Result<i32, i64> {
+    match ready.wait() {
+        Ok(()) => Ok(pid),
+        Err(error) => {
+            roll_back_reserved_child(pid);
+            Err(-(error as i64))
+        }
+    }
+}
+
+fn roll_back_reserved_child(pid: i32) {
+    let _ = crate::sys::pidns::release_guest_pid(pid);
+    let process = aim_storage::process_namespace::ProcessIdentity::running(pid).ok();
+    let table = crate::sys::cred::by_pid_dir().cloned();
+    // SAFETY: the pid was reserved by this process's posix_spawn.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+        let mut status = 0;
+        while libc::waitpid(pid, &mut status, 0) < 0 && errno::last() == errno::EINTR {}
+    }
+    if let (Some(table), Some(process)) = (table, process) {
+        let _ = aim_storage::process_namespace::retire_mount_namespace(&table, process);
+    }
+    crate::sys::cred::forget(pid);
 }
 
 #[derive(Default)]
 struct HandoverReady {
-    complete: Mutex<bool>,
+    outcome: Mutex<Option<Result<(), errno::Errno>>>,
     changed: Condvar,
 }
 impl HandoverReady {
     fn complete(&self) {
-        *lock(&self.complete) = true;
+        *lock(&self.outcome) = Some(Ok(()));
         self.changed.notify_all();
     }
-    fn wait(&self) {
-        let mut done = lock(&self.complete);
-        while !*done {
-            done = self
+    fn fail(&self, error: errno::Errno) {
+        *lock(&self.outcome) = Some(Err(error));
+        self.changed.notify_all();
+    }
+    fn wait(&self) -> Result<(), errno::Errno> {
+        let mut outcome = lock(&self.outcome);
+        while outcome.is_none() {
+            outcome = self
                 .changed
-                .wait(done)
+                .wait(outcome)
                 .unwrap_or_else(|error| error.into_inner());
         }
+        outcome.unwrap_or(Err(errno::ECHILD))
     }
 }
 
@@ -995,22 +1041,32 @@ fn spawn_program_suspended(
     struct Setup {
         attr: libc::posix_spawnattr_t,
         actions: libc::posix_spawn_file_actions_t,
+        attr_on: bool,
+        actions_on: bool,
     }
     impl Drop for Setup {
         fn drop(&mut self) {
             unsafe {
-                if !self.actions.is_null() {
+                if self.actions_on {
                     libc::posix_spawn_file_actions_destroy(&mut self.actions);
                 }
-                if !self.attr.is_null() {
+                if self.attr_on {
                     libc::posix_spawnattr_destroy(&mut self.attr);
                 }
             }
         }
     }
     let mut setup = Setup {
+        #[cfg(target_os = "macos")]
         attr: std::ptr::null_mut(),
+        #[cfg(target_os = "macos")]
         actions: std::ptr::null_mut(),
+        #[cfg(not(target_os = "macos"))]
+        attr: unsafe { std::mem::zeroed() },
+        #[cfg(not(target_os = "macos"))]
+        actions: unsafe { std::mem::zeroed() },
+        attr_on: false,
+        actions_on: false,
     };
     let mut pid = 0;
     let checked = |error: i32| {
@@ -1022,21 +1078,23 @@ fn spawn_program_suspended(
     };
     unsafe {
         checked(libc::posix_spawnattr_init(&mut setup.attr))?;
+        setup.attr_on = true;
         aim_process::disclaim(&mut setup.attr).map_err(|error| {
             -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::ENOSYS)) as i64)
         })?;
         checked(libc::posix_spawn_file_actions_init(&mut setup.actions))?;
-        let mut all: libc::sigset_t = 0;
+        setup.actions_on = true;
+        let mut all = crate::hostlibc::empty_sigset();
         libc::sigfillset(&mut all);
-        let none: libc::sigset_t = 0;
+        let none = crate::hostlibc::empty_sigset();
         checked(libc::posix_spawnattr_setsigdefault(&mut setup.attr, &all))?;
         checked(libc::posix_spawnattr_setsigmask(&mut setup.attr, &none))?;
         checked(libc::posix_spawnattr_setflags(
             &mut setup.attr,
-            (libc::POSIX_SPAWN_CLOEXEC_DEFAULT
-                | libc::POSIX_SPAWN_SETSIGDEF
-                | libc::POSIX_SPAWN_SETSIGMASK
-                | if suspended { 0x80 } else { 0 }) as i16,
+            (aim_storage::host::POSIX_SPAWN_CLOEXEC_DEFAULT as i32
+                | libc::POSIX_SPAWN_SETSIGDEF as i32
+                | libc::POSIX_SPAWN_SETSIGMASK as i32
+                | if suspended { 0x80 } else { 0 }) as _,
         ))?;
         let mut ports = [port];
         checked(posix_spawnattr_set_registered_ports_np(
@@ -1051,16 +1109,74 @@ fn spawn_program_suspended(
                 libc::posix_spawn_file_actions_adddup2(&mut setup.actions, source, target)
             })?;
         }
-        checked(libc::posix_spawn(
+        // Darwin `posix_spawn` returns `ENOENT` when the calling thread's
+        // cwd cannot be opened, and attributes it to the executable. The
+        // guest `clone` did not name that path.
+        repair_host_cwd(std::path::Path::new(exe.to_str().unwrap_or("")).parent());
+        let spawned = libc::posix_spawn(
             &mut pid,
             exe.as_ptr(),
             &setup.actions,
             &setup.attr,
             argv.as_ptr() as *const *mut libc::c_char,
             *_NSGetEnviron() as *const *mut libc::c_char,
-        ))?;
+        );
+        if let Err(error) = map_spawn_errno(exe, spawned) {
+            return Err(error);
+        }
     }
     Ok(pid)
+}
+
+/// `posix_spawn`'s errno, as a guest `clone` result. A host `ENOENT` (the
+/// executable path, or Darwin failing to open `.`) is not a missing guest
+/// path; it is traced and reported as `EIO`.
+pub(crate) fn map_spawn_errno(exe: &std::ffi::CStr, spawned: i32) -> Result<(), i64> {
+    if spawned == 0 {
+        return Ok(());
+    }
+    let guest = errno::from_darwin(spawned);
+    if guest == libc::ENOENT {
+        crate::diag!(
+            "[linux-abi] fork: posix_spawn {} returned ENOENT (host path, not a guest path)",
+            exe.to_string_lossy()
+        );
+        return Err(-(crate::errno::EIO as i64));
+    }
+    Err(-(guest as i64))
+}
+
+/// Darwin `posix_spawn` opens `.` for the child. If that directory is gone,
+/// the spawn returns `ENOENT` for the executable. Move the host cwd to
+/// `fallback` (or `/`) so the next spawn is not that error. The guest cwd
+/// is the VFS one and is left as it is.
+pub(crate) fn repair_host_cwd(fallback: Option<&std::path::Path>) {
+    let probe = unsafe {
+        libc::open(
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if probe >= 0 {
+        unsafe { libc::close(probe) };
+        return;
+    }
+    let error = errno::last();
+    let dir = fallback.unwrap_or(std::path::Path::new("/"));
+    let dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new("/")
+    } else {
+        dir
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return;
+    };
+    crate::diag!(
+        "[linux-abi] host cwd is not a directory (errno {error}); chdir {}",
+        dir.display()
+    );
+    unsafe { libc::chdir(path.as_ptr()) };
 }
 
 #[cfg(test)]
@@ -1245,6 +1361,7 @@ fn serve(
     mut fork_lease: Option<aim_storage::verity_control::ForkLease>,
     ready: std::sync::Arc<HandoverReady>,
 ) {
+    let mut acknowledged = false;
     let mut hello: Received<Header> = Received {
         msg: Header::default(),
         trailer: [0; 128],
@@ -1360,6 +1477,8 @@ fn serve(
                 };
                 if sent != 0 {
                     crate::diag!("[linux-abi] fork ready acknowledgement: kr {sent:#x}");
+                } else if error == 0 {
+                    acknowledged = true;
                 }
             }
         } else {
@@ -1376,7 +1495,11 @@ fn serve(
     // SAFETY: dropping our receive right; the child's send right dies.
     unsafe { mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1) };
     handover_done();
-    ready.complete();
+    if acknowledged {
+        ready.complete();
+    } else {
+        ready.fail(errno::ECHILD);
+    }
 }
 
 // ---- the child ----------------------------------------------------------------------
@@ -1731,9 +1854,31 @@ fn become_child(h: Handover) -> String {
     super::child_started(c, stack, set_tid, clear_tid);
     if let Some(p) = thread_of {
         super::super::procrec::set_tgid(p);
+    } else {
+        note_child_apex();
     }
     // SAFETY: this thread's context, holding the forking thread's registers.
     unsafe { context::resume(ctx) }
+}
+
+/// The child's apex mounts, after `clone` has a pid. A fork without
+/// `CLONE_NEWNS` reloaded the namespace journal. The program this child
+/// will exec, and that program's `PT_INTERP`, are not known yet: `execve`
+/// logs the interpreter it actually resolves.
+fn note_child_apex() {
+    if !crate::sys::tracing() {
+        return;
+    }
+    // SAFETY: this process's pid.
+    let pid = unsafe { libc::getpid() };
+    let apex = crate::vfs::own_mounts_text()
+        .lines()
+        .filter(|line| line.contains("/apex"))
+        .take(12)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let page = super::super::exec::probe_page("/apex/com.android.runtime/bin/linker64");
+    crate::diag!("[linux-abi] fork child pid={pid} linker64 {page} apex={apex}");
 }
 
 fn confirm_ready(parent: Port, member: u64) -> Result<(), String> {
@@ -1807,7 +1952,7 @@ mod tests {
         let (returned, returned_rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             entered.send(()).unwrap();
-            waiter.wait();
+            waiter.wait().unwrap();
             returned.send(()).unwrap();
         });
         entered_rx.recv().unwrap();
@@ -1818,6 +1963,79 @@ mod tests {
         ready.complete();
         returned_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn fork_result_is_not_success_when_the_child_never_readies() {
+        let ready = std::sync::Arc::new(HandoverReady::default());
+        let waiter = ready.clone();
+        let thread = std::thread::spawn(move || waiter.wait());
+        ready.fail(errno::ECHILD);
+        assert_eq!(thread.join().unwrap(), Err(errno::ECHILD));
+    }
+
+    fn spawn_shell(script: &str) -> i32 {
+        let mut pid = 0;
+        let script = std::ffi::CString::new(script).unwrap();
+        let arg0 = c"sh";
+        let arg1 = c"-c";
+        let mut argv = [
+            arg0.as_ptr(),
+            arg1.as_ptr(),
+            script.as_ptr(),
+            std::ptr::null(),
+        ];
+        let rc = unsafe {
+            libc::posix_spawn(
+                &mut pid,
+                c"/bin/sh".as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                argv.as_ptr() as *const *mut libc::c_char,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "posix_spawn");
+        pid
+    }
+
+    /// A pid reserved for clone is not a child until it is ready to run
+    /// guest instructions. Readiness failing reaps that pid.
+    #[test]
+    fn a_reserved_pid_that_never_becomes_ready_is_not_a_clone() {
+        let pid = spawn_shell("exit 127");
+        let ready = HandoverReady::default();
+        ready.fail(errno::ECHILD);
+        assert_eq!(commit_clone(pid, &ready), Err(-(errno::ECHILD as i64)));
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(errno::last(), errno::ECHILD);
+    }
+
+    /// Readiness publishes the pid, and the child is still running.
+    #[test]
+    fn a_ready_child_is_the_clone_and_stays_alive() {
+        let pid = spawn_shell("sleep 30");
+        struct Reap(i32);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    let mut status = 0;
+                    while libc::waitpid(self.0, &mut status, 0) < 0 && errno::last() == errno::EINTR
+                    {
+                    }
+                }
+            }
+        }
+        let reap = Reap(pid);
+        let ready = HandoverReady::default();
+        ready.complete();
+        assert_eq!(commit_clone(reap.0, &ready), Ok(reap.0));
+        assert_eq!(unsafe { libc::kill(reap.0, 0) }, 0);
     }
 
     #[test]

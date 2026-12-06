@@ -9,9 +9,13 @@
 //! Every map and program is a file in the boot's runtime directory
 //! (`<runtime>/bpf-objects`); a pin is an empty file of its own in the bpffs
 //! area of the path map that names it in a host attribute the guest cannot
-//! set (`bpf_object::pin`), and `BPF_OBJ_GET` opens the object it names, so
-//! any process that holds the fd (by fork, SCM_RIGHTS or binder) reaches the
-//! same object. As bpffs, the area makes no other files (`fs::openat`). A map
+//! set (`bpf_object::pin`). `mount` of bpf on that path keeps the same
+//! directory. `BPF_OBJ_GET` opens the object it names, including a 16-byte
+//! attr (pathname, bpf_fd, file_flags) with `BPF_F_RDONLY` or with
+//! `file_flags` 0, from any process that resolves that bpffs. Nothing pinned
+//! at the path is `ENOENT`. A process that holds the fd (by fork, SCM_RIGHTS
+//! or binder) reaches the same object. As bpffs, the area makes no other
+//! files (`fs::openat`). A map
 //! file is its data (at offset 0, so a ring buffer's mmap sees the kernel
 //! layout) followed by a header (`aim_storage::bpf_object`, which host
 //! services read too); processes map it shared and serialize updates with
@@ -52,6 +56,7 @@ const OBJ_GET: u64 = 7;
 const PROG_ATTACH: u64 = 8;
 const PROG_DETACH: u64 = 9;
 const OBJ_GET_INFO_BY_FD: u64 = 15;
+const PROG_QUERY: u64 = 16;
 const BTF_LOAD: u64 = 18;
 const MAP_FREEZE: u64 = 22;
 const LINK_CREATE: u64 = 28;
@@ -99,7 +104,7 @@ fn create_object(mut header: Header, data_len: usize, initial: Option<&[u8]>, ac
     let result = (|| {
         let fd = file.as_raw_fd();
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-            || unsafe { libc::fchflags(fd, MARK) } < 0
+            || unsafe { aim_storage::host::fchflags(fd, MARK) } < 0
         {
             return Err(errno::last());
         }
@@ -173,7 +178,7 @@ fn file_access(flags: u32) -> Result<i32, i64> {
 }
 /// `st_flags` of an object file: neither ashmem's, a memfd's nor a
 /// dma-buf's, which all have UF_NODUMP.
-const MARK: u32 = libc::UF_HIDDEN | libc::UF_OPAQUE;
+const MARK: u32 = aim_storage::host::UF_HIDDEN | aim_storage::host::UF_OPAQUE;
 
 /// Duplicate a fully initialized private description into a new guest
 /// slot, an object's (`fdtab::Kind::Bpf`) before the guest can reach it.
@@ -206,7 +211,7 @@ pub(super) fn adopt(fd: i32) {
     // SAFETY: fstat into a local buffer.
     if unsafe { libc::fstat(fd, &mut st) } == 0
         && st.st_mode & libc::S_IFMT == libc::S_IFREG
-        && st.st_flags & (MARK | libc::UF_NODUMP) == MARK
+        && aim_storage::host::file_flags(&st) & (MARK | aim_storage::host::UF_NODUMP) == MARK
         && is_object(fd)
     {
         fdtab::insert(fd, fdtab::Kind::Bpf);
@@ -215,15 +220,18 @@ pub(super) fn adopt(fd: i32) {
 
 /// Whether `region` maps an object file.
 pub(super) fn maps_object(region: &super::vmmap::Region) -> bool {
-    use std::os::{darwin::fs::MetadataExt as _, unix::fs::MetadataExt};
+    #[cfg(target_os = "macos")]
+    use std::os::darwin::fs::MetadataExt as _;
+    use std::os::unix::fs::MetadataExt;
     let Some((path, dev, ino)) = &region.file else {
         return false;
     };
     std::fs::metadata(path).is_ok_and(|m| {
-        m.is_file()
-            && m.dev() == *dev
-            && m.ino() == *ino
-            && m.st_flags() & (MARK | libc::UF_NODUMP) == MARK
+        #[cfg(target_os = "macos")]
+        let flags = m.st_flags();
+        #[cfg(not(target_os = "macos"))]
+        let flags = 0;
+        m.is_file() && m.dev() == *dev && m.ino() == *ino && flags & (MARK | aim_storage::host::UF_NODUMP) == MARK
     })
 }
 
@@ -703,7 +711,7 @@ fn object_path(fd: i32) -> Option<CString> {
     }
     let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0 {
+    if unsafe { crate::sys::fgetpath(fd, buf.as_mut_ptr()) } == 0 {
         let n = buf.iter().position(|&c| c == 0)?;
         let path = std::ffi::OsStr::from_bytes(&buf[..n]);
         if let Ok(metadata) = std::fs::metadata(path)
@@ -732,7 +740,7 @@ fn object_path(fd: i32) -> Option<CString> {
 pub(crate) fn is_object(fd: i32) -> bool {
     let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+    if unsafe { crate::sys::fgetpath(fd, buf.as_mut_ptr()) } != 0 {
         return false;
     }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -1029,12 +1037,14 @@ pub fn bpf(a: [u64; 6]) -> i64 {
         // pathname, bpf_fd, file_flags, path_fd
         OBJ_PIN => obj_pin(u64_at(0), object_fd.unwrap(), u32s[3], u32s[4]),
         OBJ_GET => obj_get(u64_at(0), u32s[3], u32s[4]),
-        PROG_ATTACH | PROG_DETACH if matches!(u32s[2], sock_create::ATTACH | 8 | 9) => {
+        PROG_ATTACH | PROG_DETACH if sock_create::cgroup_query_type(u32s[2]) => {
             sock_create::attach(&u32s, cmd == PROG_DETACH)
                 .map_or_else(|error| -(error as i64), |()| 0)
         }
-        // Other hook families remain #2268.
-        PROG_ATTACH | PROG_DETACH => 0,
+        // A type `prog_type` does not know. An unknown type is EINVAL.
+        // A known non-cgroup type is EOPNOTSUPP. Neither records a program.
+        PROG_ATTACH | PROG_DETACH => sock_create::unimplemented_attach(u32s[2]),
+        PROG_QUERY => sock_create::query(attr, size, &u32s),
         LINK_CREATE => -(EINVAL as i64),
         OBJ_GET_INFO_BY_FD => {
             // bpf_fd, info_len, info
@@ -1463,6 +1473,169 @@ mod tests {
         a[4..6].copy_from_slice(&ptr(value));
         a[6] = flags as u32;
         call(cmd, &mut a)
+    }
+
+    /// A 16-byte `BPF_OBJ_*` attr: pathname, bpf_fd, file_flags.
+    fn bpf16(cmd: u64, path: &std::ffi::CStr, fd: u32, file_flags: u32) -> i64 {
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(&(path.as_ptr() as u64).to_ne_bytes());
+        raw[8..12].copy_from_slice(&fd.to_ne_bytes());
+        raw[12..16].copy_from_slice(&file_flags.to_ne_bytes());
+        bpf([cmd, raw.as_ptr() as u64, 16, 0, 0, 0])
+    }
+
+    /// Pin into the bpffs, then drop the `mount` entry. A later process
+    /// whose table has only the path-map bpffs resolves that same
+    /// directory and opens the object. A path never pinned is `ENOENT`.
+    #[test]
+    fn a_pin_is_what_a_later_process_gets_with_a_short_attr() {
+        if fdtab::isolated_kernel_test(
+            "sys::bpf::tests::a_pin_is_what_a_later_process_gets_with_a_short_attr",
+        ) {
+            return;
+        }
+        crate::diag::install_signal_handlers();
+        let dir = std::env::temp_dir().join(format!(
+            "bpf-pin-view-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (root, bpf_dir) = (dir.join("root"), dir.join("bpf"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&bpf_dir).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let bpf_dir = std::fs::canonicalize(&bpf_dir).unwrap();
+        let map = dir.join("path-map");
+        std::fs::write(
+            &map,
+            format!("bpf\t/sys/fs/bpf\t{}\n", bpf_dir.display()),
+        )
+        .unwrap();
+        vfs::init(&root, Some(&map)).unwrap();
+        let (source, target, fstype) = (c"bpf", c"/sys/fs/bpf", c"bpf");
+        let flags = 2 | 4 | 8;
+        assert_eq!(
+            super::super::mount::mount([
+                source.as_ptr() as u64,
+                target.as_ptr() as u64,
+                fstype.as_ptr() as u64,
+                flags,
+                0,
+                0,
+            ]),
+            0
+        );
+        let mut create = [0u32; 24];
+        create[..5].copy_from_slice(&[ARRAY, 4, 8, 8, 0]);
+        let fd = call(MAP_CREATE, &mut create);
+        assert!(fd >= 0, "map: {fd}");
+        let path = c"/sys/fs/bpf/shared-obj";
+        assert_eq!(bpf16(OBJ_PIN, path, fd as u32, 0), 0);
+        let (host, _) = vfs::lookup("/sys/fs/bpf/shared-obj");
+        assert!(
+            host.starts_with(&bpf_dir),
+            "pin landed outside the path-map bpffs: {}",
+            host.display()
+        );
+        let key = 1u32;
+        let value = 0x1122_3344_5566_7788u64;
+        let mut stored = value;
+        assert_eq!(
+            elem(
+                fd,
+                MAP_UPDATE_ELEM,
+                (&key as *const u32).cast(),
+                (&mut stored as *mut u64).cast(),
+                0
+            ),
+            0
+        );
+        let at = vfs::LINUX_AT_FDCWD as u64;
+        assert_eq!(
+            super::super::fsops::fchmodat([at, path.as_ptr() as u64, 0o440, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            super::super::fsops::fchownat([at, path.as_ptr() as u64, 0, 0xbbd, 0, 0]),
+            0
+        );
+        let read_back = |flags: u32| {
+            let got = bpf16(OBJ_GET, path, 0, flags);
+            assert!(got >= 0, "get flags {flags}: {got}");
+            let mut out = [0u8; 8];
+            assert_eq!(
+                elem(
+                    got,
+                    MAP_LOOKUP_ELEM,
+                    (&key as *const u32).cast(),
+                    out.as_mut_ptr(),
+                    0
+                ),
+                0
+            );
+            assert_eq!(out, value.to_ne_bytes());
+            assert_eq!(super::super::fs::close([got as u64, 0, 0, 0, 0, 0]), 0);
+        };
+        read_back(F_RDONLY);
+        read_back(0);
+        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(vfs::remove_mount("/sys/fs/bpf"), Ok(true));
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let code = later_get(path, key, value);
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(libc::WIFEXITED(status), "later process status {status}");
+        assert_eq!(libc::WEXITSTATUS(status), 0, "later process {status}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn later_get(path: &std::ffi::CStr, key: u32, value: u64) -> i32 {
+        let got = bpf16(OBJ_GET, path, 0, F_RDONLY);
+        if got < 0 {
+            return 10;
+        }
+        let mut out = [0u8; 8];
+        if elem(
+            got,
+            MAP_LOOKUP_ELEM,
+            (&key as *const u32).cast(),
+            out.as_mut_ptr(),
+            0,
+        ) != 0
+            || out != value.to_ne_bytes()
+        {
+            return 11;
+        }
+        let _ = super::super::fs::close([got as u64, 0, 0, 0, 0, 0]);
+        let again = bpf16(OBJ_GET, path, 0, 0);
+        if again < 0 {
+            return 12;
+        }
+        out = [0u8; 8];
+        if elem(
+            again,
+            MAP_LOOKUP_ELEM,
+            (&key as *const u32).cast(),
+            out.as_mut_ptr(),
+            0,
+        ) != 0
+            || out != value.to_ne_bytes()
+        {
+            return 13;
+        }
+        let _ = super::super::fs::close([again as u64, 0, 0, 0, 0, 0]);
+        let missing = c"/sys/fs/bpf/not-pinned";
+        if bpf16(OBJ_GET, missing, 0, F_RDONLY) != -(ENOENT as i64) {
+            return 14;
+        }
+        if bpf16(OBJ_GET, missing, 0, 0) != -(ENOENT as i64) {
+            return 15;
+        }
+        0
     }
 
     #[test]

@@ -70,10 +70,13 @@ const PF_KEY_V2: u64 = 2;
 const L_SOCK_STREAM: u64 = 1;
 const L_SOCK_DGRAM: u64 = 2;
 const L_SOCK_RAW: u64 = 3;
+/// Linux `IPPROTO_RAW`. The xtables socket, not a packet socket.
+const IPPROTO_RAW: u64 = 255;
 const L_SOCK_SEQPACKET: u64 = 5;
 const L_SOCK_NONBLOCK: u64 = 0o4000;
 const L_SOCK_CLOEXEC: u64 = 0o2000000;
 
+const EPERM: i64 = 1;
 const EAFNOSUPPORT: i64 = 97;
 pub(super) const ENOTSOCK: i64 = 88;
 const EPROTONOSUPPORT: i64 = 93;
@@ -618,7 +621,7 @@ fn own_cred() -> Cred {
 }
 
 fn peer_cred(fd: i32) -> Option<Cred> {
-    Some(cred_of(get_int(fd, 0, libc::LOCAL_PEERPID)?))
+    Some(cred_of(get_int(fd, 0, aim_storage::host::LOCAL_PEERPID)?))
 }
 
 const FRAME: usize = 16;
@@ -1007,7 +1010,7 @@ fn new_host_socket(domain: i32, ty: i32) -> Result<i32, i64> {
     if fd < 0 {
         return Err(-(errno::last() as i64));
     }
-    set_int(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
+    set_int(fd, libc::SOL_SOCKET, aim_storage::host::SO_NOSIGPIPE, 1);
     Ok(fd)
 }
 
@@ -1058,6 +1061,42 @@ pub fn socket(a: [u64; 6]) -> i64 {
             fdtab::insert(fd, Kind::Sock(Sock::new(st)));
             fd
         }
+        // SOCK_RAW + IPPROTO_RAW is the xtables control socket. A Darwin
+        // raw socket does not implement IPT_SO_* / IP6T_SO_*, and Darwin
+        // returns EPERM for the socket itself. The guest-visible table
+        // lives in `xtables`.
+        L_AF_INET | L_AF_INET6 if base == L_SOCK_RAW && proto == IPPROTO_RAW => {
+            if !super::cred::capable(13) {
+                return -EPERM;
+            }
+            let fd = match new_host_socket(libc::AF_UNIX, libc::SOCK_DGRAM) {
+                Ok(fd) => fd,
+                Err(e) => return e,
+            };
+            if let Err(error) = super::bpf::socket_create() {
+                unsafe {
+                    libc::close(fd);
+                }
+                return -(error as i64);
+            }
+            let groups = match super::bpf::socket_cgroup() {
+                Ok(groups) => groups,
+                Err(error) => {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    return -(error as i64);
+                }
+            };
+            let o = InetOpts {
+                domain: domain as u32,
+                protocol: IPPROTO_RAW as u32,
+                bpf_groups: Mutex::new(groups),
+                ..InetOpts::default()
+            };
+            fdtab::insert(fd, Kind::Sock(Sock::of(SockType::Raw, Family::Inet(o))));
+            fd
+        }
         L_AF_INET | L_AF_INET6 => {
             let host_ty = match base {
                 L_SOCK_STREAM => libc::SOCK_STREAM,
@@ -1082,7 +1121,7 @@ pub fn socket(a: [u64; 6]) -> i64 {
                 }
                 return -(error as i64);
             }
-            set_int(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
+            set_int(fd, libc::SOL_SOCKET, aim_storage::host::SO_NOSIGPIPE, 1);
             let groups = match super::bpf::socket_cgroup() {
                 Ok(groups) => groups,
                 Err(error) => {
@@ -1197,7 +1236,7 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
         return -(errno::last() as i64);
     }
     for fd in fds {
-        set_int(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
+        set_int(fd, libc::SOL_SOCKET, aim_storage::host::SO_NOSIGPIPE, 1);
         setup_unix(fd, st);
         fdtab::set_flags(fd, ty & L_SOCK_NONBLOCK != 0, ty & L_SOCK_CLOEXEC != 0);
         fdtab::insert(fd, Kind::Sock(Sock::new(st)));
@@ -1418,11 +1457,12 @@ pub fn connect(a: [u64; 6]) -> i64 {
             // `unix_dgram_connect` of AF_UNSPEC disconnects; Darwin's
             // connect does, then fails with EINVAL.
             if let Some(s) = any_sock(&input).filter(|s| s.unix_datagram()) {
-                let unspec = libc::sockaddr {
-                    sa_len: 2,
-                    sa_family: libc::AF_UNSPEC as u8,
-                    sa_data: [0; 14],
-                };
+                let mut unspec: libc::sockaddr = unsafe { std::mem::zeroed() };
+                #[cfg(target_os = "macos")]
+                {
+                    unspec.sa_len = 2;
+                }
+                unspec.sa_family = libc::AF_UNSPEC as _;
                 let connected = had_peer(&s, fd);
                 // SAFETY: a sockaddr of ours, of its length.
                 unsafe { libc::connect(fd, &unspec, 2) };
@@ -1746,7 +1786,7 @@ pub fn accept4(a: [u64; 6]) -> i64 {
         flags & L_SOCK_NONBLOCK != 0,
         flags & L_SOCK_CLOEXEC != 0,
     );
-    set_int(nfd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
+    set_int(nfd, libc::SOL_SOCKET, aim_storage::host::SO_NOSIGPIPE, 1);
     let peer = linux_addr_of_host(&sa, len);
     if let Some(l) = sock(&input) {
         let s = Sock::new(l.ty);
@@ -1861,7 +1901,7 @@ fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
         let known = if peer { &s.peer } else { &s.local };
         if let Some(n) = known.lock().unwrap().clone() {
             // A peer name is only valid while connected.
-            if !peer || get_int(fd, 0, libc::LOCAL_PEERPID).is_some() {
+            if !peer || get_int(fd, 0, aim_storage::host::LOCAL_PEERPID).is_some() {
                 user_try!(put_addr(&n, out, outlen));
                 return 0;
             }
@@ -2466,10 +2506,10 @@ fn sendmsg_host(
         m.msg_namelen = len;
     }
     m.msg_iov = iov.as_mut_ptr();
-    m.msg_iovlen = iov.len() as i32;
+    m.msg_iovlen = iov.len() as _;
     if !ctrl.is_empty() {
         m.msg_control = ctrl.as_mut_ptr().cast();
-        m.msg_controllen = ctrl.len() as u32;
+        m.msg_controllen = ctrl.len() as _;
     }
     // SAFETY: a msghdr over live buffers.
     errno::check(unsafe { libc::sendmsg(fd, &m, flags) } as i64)
@@ -2945,10 +2985,10 @@ fn recvmsg_host(
         m.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
     }
     m.msg_iov = iov.as_mut_ptr();
-    m.msg_iovlen = iov.len() as i32;
+    m.msg_iovlen = iov.len() as _;
     if !ctrl.is_empty() {
         m.msg_control = ctrl.as_mut_ptr().cast();
-        m.msg_controllen = ctrl.len() as u32;
+        m.msg_controllen = ctrl.len() as _;
     }
     // SAFETY: a msghdr over live buffers.
     let r = unsafe { libc::recvmsg(fd, &mut m, flags) };
@@ -2978,7 +3018,7 @@ pub(super) fn fionread(fd: i32) -> Option<Result<i32, i64>> {
     };
     match (&s.family, s.ty) {
         (Family::Inet(o), _) if o.link_udp.load(Ordering::Relaxed) => Some(
-            get_int(fd, libc::SOL_SOCKET, libc::SO_NREAD)
+            get_int(fd, libc::SOL_SOCKET, aim_storage::host::SO_NREAD)
                 .map(|n| (n - 16).max(0))
                 .ok_or_else(|| -(errno::last() as i64)),
         ),
@@ -2996,7 +3036,7 @@ pub(super) fn fionread(fd: i32) -> Option<Result<i32, i64>> {
 /// The first queued datagram's payload: Darwin's SO_NREAD (the first
 /// record's data), less the header of a framed one.
 fn next_datagram(fd: i32) -> Result<i32, i64> {
-    let Some(n) = get_int(fd, libc::SOL_SOCKET, libc::SO_NREAD) else {
+    let Some(n) = get_int(fd, libc::SOL_SOCKET, aim_storage::host::SO_NREAD) else {
         return Err(-(errno::last() as i64));
     };
     if (n as usize) < FRAME {
@@ -3794,7 +3834,7 @@ fn set_buffer(fd: i32, opt: u64, v: i32) -> i64 {
     let mut len = std::mem::size_of::<i32>();
     // SAFETY: an int sysctl into a local of its size.
     let read = unsafe {
-        libc::sysctlbyname(
+        crate::hostlibc::sysctlbyname(
             c"kern.ipc.maxsockbuf".as_ptr(),
             (&mut max as *mut i32).cast(),
             &mut len,
@@ -3824,7 +3864,7 @@ fn int_option(level: u64, opt: u64) -> Option<(i32, i32)> {
         (1, L_SO_SNDLOWAT) => (libc::SOL_SOCKET, libc::SO_SNDLOWAT),
         (1, L_SO_ACCEPTCONN) => (libc::SOL_SOCKET, libc::SO_ACCEPTCONN),
         (IPPROTO_TCP, 1) => (libc::IPPROTO_TCP, libc::TCP_NODELAY),
-        (IPPROTO_TCP, 4) => (libc::IPPROTO_TCP, libc::TCP_KEEPALIVE),
+        (IPPROTO_TCP, 4) => (libc::IPPROTO_TCP, aim_storage::host::TCP_KEEPALIVE),
         (IPPROTO_TCP, 5) => (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL),
         (IPPROTO_TCP, 6) => (libc::IPPROTO_TCP, libc::TCP_KEEPCNT),
         (IPPROTO_IP, 1) => (libc::IPPROTO_IP, libc::IP_TOS),
@@ -3851,12 +3891,57 @@ fn put_opt(v: &[u8], out: u64, outlen: u64) -> i64 {
     0
 }
 
+fn inet_domain(input: &SocketInput) -> Option<u16> {
+    match any_sock(input).as_deref().map(|s| &s.family) {
+        Some(Family::Inet(o)) => Some(o.domain as u16),
+        _ => None,
+    }
+}
+
+/// `IPT_SO_*` / `IP6T_SO_*` on an AF_INET or AF_INET6 socket. None: not one of them.
+fn xtables_setsockopt(input: &SocketInput, level: u64, opt: u64, val: u64, len: u32) -> Option<i64> {
+    let domain = inet_domain(input)?;
+    if !super::xtables::sets(domain, level, opt) {
+        return None;
+    }
+    if len as usize > super::xtables::MAX_BYTES {
+        return Some(-(errno::ENOMEM as i64));
+    }
+    let buf = user_try!(super::user_memory::read_exact(val, len as usize));
+    Some(match super::xtables::set(domain, opt, &buf) {
+        Ok(()) => 0,
+        Err(error) => -(error as i64),
+    })
+}
+
+fn xtables_getsockopt(input: &SocketInput, level: u64, opt: u64, val: u64, len: u64) -> Option<i64> {
+    let domain = inet_domain(input)?;
+    if !super::xtables::gets(domain, level, opt) {
+        return None;
+    }
+    let cap = user_read!(len, u32) as usize;
+    if cap > super::xtables::MAX_BYTES {
+        return Some(-(errno::ENOMEM as i64));
+    }
+    let mut buf = user_try!(super::user_memory::read_exact(val, cap));
+    Some(match super::xtables::get(domain, opt, &mut buf) {
+        Ok(()) => {
+            user_try!(super::user_memory::write_exact(val, &buf));
+            0
+        }
+        Err(error) => -(error as i64),
+    })
+}
+
 pub fn setsockopt(a: [u64; 6]) -> i64 {
     let input = match SocketInput::capture(a[0] as i32) {
         Ok(input) => input,
         Err(error) => return error,
     };
     let (fd, level, opt, val, len) = (input.fd(), a[1], a[2], a[3], a[4] as u32);
+    if let Some(r) = xtables_setsockopt(&input, level, opt, val, len) {
+        return r;
+    }
     let int = || {
         if len < 4 {
             None
@@ -3985,7 +4070,7 @@ pub fn setsockopt(a: [u64; 6]) -> i64 {
             let t = user_read!(val, [i64; 2]);
             let tv = libc::timeval {
                 tv_sec: t[0],
-                tv_usec: t[1] as i32,
+                tv_usec: t[1] as _,
             };
             let o = if matches!(opt, L_SO_RCVTIMEO | L_SO_RCVTIMEO_NEW) {
                 libc::SO_RCVTIMEO
@@ -4194,9 +4279,9 @@ fn bind_host_interface(fd: i32, index: u32) -> Result<(), errno::Errno> {
     unsafe { libc::getsockname(fd, (&mut sa as *mut libc::sockaddr_storage).cast(), &mut sl) };
     let v6 = sa.ss_family as i32 == libc::AF_INET6;
     let (l, o) = if v6 {
-        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+        (libc::IPPROTO_IPV6, aim_storage::host::IPV6_BOUND_IF)
     } else {
-        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+        (libc::IPPROTO_IP, aim_storage::host::IP_BOUND_IF)
     };
     let i = index as i32;
     // SAFETY: an int option on the host socket.
@@ -4240,7 +4325,7 @@ fn host_protocol(fd: i32) -> i32 {
     let mut info = [0u8; SIZE];
     // SAFETY: proc_pidfdinfo into a buffer of the struct's size.
     let n = unsafe {
-        libc::proc_pidfdinfo(
+        crate::hostlibc::proc_pidfdinfo(
             libc::getpid(),
             fd,
             PROC_PIDFDSOCKETINFO,
@@ -4276,7 +4361,7 @@ fn socket_info(fd: i32) -> Option<[u8; SOCKET_FDINFO]> {
     let mut info = [0u8; SOCKET_FDINFO];
     // SAFETY: proc_pidfdinfo into a buffer of the struct's size.
     let n = unsafe {
-        libc::proc_pidfdinfo(
+        crate::hostlibc::proc_pidfdinfo(
             libc::getpid(),
             fd,
             PROC_PIDFDSOCKETINFO,
@@ -4422,6 +4507,9 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
     if let Err(e) = is_socket(fd) {
         return e;
     }
+    if let Some(r) = xtables_getsockopt(&input, level, opt, val, len) {
+        return r;
+    }
     if let Some(s) = any_sock(&input) {
         let int = |v: i32| put_opt(&v.to_le_bytes(), val, len);
         match (level, opt, &s.family) {
@@ -4484,6 +4572,15 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
             (1, L_SO_TYPE, Family::Packet(_)) => return int(L_SOCK_RAW as i32),
             (1, L_SO_PROTOCOL, Family::Netlink(n)) => return int(n.proto as i32),
             (1, L_SO_PROTOCOL, Family::Packet(p)) => return int(p.protocol() as i32),
+            (1, L_SO_TYPE, Family::Inet(o)) if o.protocol == IPPROTO_RAW as u32 => {
+                return int(L_SOCK_RAW as i32);
+            }
+            (1, L_SO_PROTOCOL, Family::Inet(o)) if o.protocol == IPPROTO_RAW as u32 => {
+                return int(IPPROTO_RAW as i32);
+            }
+            (1, L_SO_DOMAIN, Family::Inet(o)) if o.protocol == IPPROTO_RAW as u32 => {
+                return int(o.domain as i32);
+            }
             _ => {}
         }
     }

@@ -17,6 +17,7 @@ writes.
 | The guest's IPv6 addresses standing for the Mac's (NAT66) | `sys/nat66.rs` |
 | The Mac's network: default routes, addresses, gateways, MTU, DNS servers; watching it | `crates/aim-uplink` (also the app host's `connectivity`); the test hook, the lease and the advertisement: `sys/uplink.rs` |
 | NETLINK_ROUTE: dumps, changes, group announcements | `sys/netlink.rs` |
+| xtables (`IPPROTO_RAW` raw socket, `IPT_SO_*` / `IP6T_SO_*`) | `sys/xtables.rs` |
 | AF_PACKET SOCK_RAW and classic BPF filters | `sys/packet.rs` |
 | `eth0`'s virtual router: DHCP and ARP | `sys/dhcp.rs` |
 | Interface ioctls (`SIOCGIFFLAGS`, `SIOCSIFADDR`, `SIOCGIFINDEX`, ...) | `netif::ioctl` |
@@ -172,7 +173,9 @@ reply and each announcement is one datagram sent to the listening names
 (a dump is several reads, as on Linux). Port ids are the process id, then
 negative numbers, as Linux autobinds. Supported: RTM_GETLINK (dump and by
 index or name), RTM_GETADDR dumps, RTM_NEWLINK/RTM_SETLINK (flags, MTU),
-RTM_NEWADDR, RTM_DELADDR, RTM_GETROUTE dumps of the IPv6 table, and the
+RTM_NEWADDR, RTM_DELADDR, RTM_GETROUTE dumps of the IPv6 table and of
+every route a completed RTM_NEWROUTE recorded, RTM_NEWRULE/RTM_DELRULE/
+RTM_GETRULE for the same kind of recorded rule table, and the
 groups RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR,
 RTNLGRP_IPV6_ROUTE, RTNLGRP_IPV6_PREFIX and RTNLGRP_ND_USEROPT. An address
 keeps the lifetimes RTM_NEWADDR gives
@@ -180,10 +183,23 @@ it (IFA_CACHEINFO, as IpClient sets a lease's): it is reported with the
 seconds left, deprecated when its preferred lifetime runs out and removed
 when its valid one does, both announced; they are checked whenever a
 process looks at the devices, which a process following the Mac's network
-does every 2 s. There is no IPv4 routing table (netd keeps those routes as
-bookkeeping, and the host routes); RTM_GETNEIGH and RTM_GETRULE dump
-nothing. Other requests are EOPNOTSUPP, other netlink families
-EPROTONOSUPPORT.
+does every 2 s. FIB rules and routes added with RTM_NEWRULE and
+RTM_NEWROUTE are recorded and returned by a later dump; deleting one
+removes that record. The table starts empty. The host still routes
+sockets that carry traffic. RTM_GETNEIGH dumps nothing. Other requests are
+EOPNOTSUPP, other netlink families EPROTONOSUPPORT. `NETLINK_NFLOG` and
+`NETLINK_NETFILTER` stay `EPROTONOSUPPORT`.
+
+**xtables.** An `AF_INET` or `AF_INET6` `SOCK_RAW` `IPPROTO_RAW` socket is
+not a host raw socket. Creating it takes `CAP_NET_RAW`. `IPT_SO_GET_INFO`
+and `IPT_SO_GET_ENTRIES` (and the `IP6T_SO_*` forms) return the recorded
+table. The first use of a built-in name (`filter`, `nat`, `mangle`,
+`raw`, `security`) records the kernel's initial policy entries, the same
+ones `table_init` installs; an unknown name is `ENOENT`. `IPT_SO_SET_REPLACE`
+and `IPT_SO_SET_ADD_COUNTERS` take `CAP_NET_ADMIN` and record what they
+were given, which a later get returns. No other ruleset is seeded. A
+sockopt outside those commands is `ENOPROTOOPT`. Other `SOCK_RAW`
+protocols are still host sockets.
 
 **IPv6 configuration.** `/proc/sys/net/ipv6/conf/{all,default,lo,eth0}`
 hold Linux 6.6's per-device IPv6 configuration (`ipv6_devconf`, and

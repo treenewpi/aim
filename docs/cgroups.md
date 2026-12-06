@@ -77,7 +77,20 @@ tasks; a zero runtime is not a CFS priority ceiling.
 The unified hierarchy exposes process membership, population and empty
 controller/subtree-control lists; migrations check the common ancestor's
 write permission using the control file opener's saved credentials. CPU/cpuset/I/O stay bound to
-v1, and no memory controller is advertised. Freezing is unavailable:
+v1, and no memory controller is advertised. `/proc/cgroups` lists those
+three v1 controllers (`proc_cgroupstats_show`): a controller that is not
+mounted has hierarchy 0 and is enabled, and cgroup2 is not a line in that
+file. SetupCgroups mounts the v2 hierarchy at `/sys/fs/cgroup` and each v1
+controller at its `cgroups.json` path only when the caller is pid 1 in
+the guest namespace. The `525d4cc` remasure reached the `/proc/cgroups`
+probe and did not mount, because init's `getpid` was not 1; that
+remasure is in `docs/boot-status.md`. On `edee7fd` init was guest pid 1
+and those mounts ran. A pid written to `cgroup.procs` or `tasks` is a
+guest pid, translated as `kill` and `wait` translate it, and the
+membership records the host process. A pid that is not in the namespace
+stays `ESRCH`. No memory controller is filled in, and `subtree_control`
+of `+memory` stays `ENOENT`. The mount is the hierarchy the
+control files are filled into. An absent path stays `ENOENT`. Freezing is unavailable:
 `task_suspend` would also suspend the in-process agent needed to unfreeze;
 selective `thread_suspend` cannot preserve Linux freezer wakeup, fork and
 exit semantics. `cgroup.freeze` is absent and opening it returns ENOENT,

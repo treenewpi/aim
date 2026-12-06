@@ -4,7 +4,7 @@
 //! kernel/bpf/cgroup.c and net/ipv4/af_inet.c / net/ipv6/af_inet6.c.
 use super::*;
 use crate::errno::{EACCES, EOPNOTSUPP, Errno};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SOCK: u32 = 9;
 pub(super) const ATTACH: u32 = 2;
@@ -239,22 +239,56 @@ fn dst_if_load(op: u8, dst: usize, src: usize) -> usize {
 }
 
 fn identity(group: &Path, root: &Path) -> Result<String, Errno> {
-    use std::os::macos::fs::MetadataExt;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     group.strip_prefix(root).map_err(|_| EBADF)?;
     let stat = std::fs::metadata(group).map_err(io)?;
+    let file = std::fs::File::open(group).map_err(io)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: local stat of an open directory.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(io(std::io::Error::last_os_error()));
+    }
+    let (born, born_nsec) = aim_storage::host::birth(&st);
     // Cgroup identity, rather than its reusable pathname. Birth time also
     // distinguishes a removed directory if Darwin reuses its inode.
-    Ok(format!(
-        "{}-{}-{}-{}",
-        stat.st_dev(),
-        stat.st_ino(),
-        stat.st_birthtime(),
-        stat.st_birthtime_nsec()
-    ))
+    Ok(format!("{}-{}-{}-{}", stat.dev(), stat.ino(), born, born_nsec))
 }
 
 fn attachment(group: &Path, root: &Path, hook: u32) -> Result<PathBuf, Errno> {
     Ok(directory(hook).join(identity(group, root)?))
+}
+
+/// The cgroup2 directory behind `fd`, and the hierarchy root. Linux's
+/// `cgroup_get_from_fd`: a missing fd or a file that is not a cgroup
+/// directory is `EBADF`.
+fn cgroup_of(fd: i32) -> Result<(PathBuf, PathBuf), Errno> {
+    let root = vfs::kernel_fs_root("cgroup2").ok_or(EBADF)?;
+    let root = root.canonicalize().map_err(io)?;
+    let path = object_path(fd).ok_or(EBADF)?;
+    let group = Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
+        .canonicalize()
+        .map_err(io)?;
+    if !group.is_dir() || !group.starts_with(&root) {
+        return Err(EBADF);
+    }
+    Ok((group, root))
+}
+
+fn attachments_lock(operation: i32) -> Result<PrivateFile, Errno> {
+    let lock = PrivateFile::allocate(|| {
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(objects_dir().join("sock-create.lock"))
+    })
+    .map_err(io)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), operation) } != 0 {
+        return Err(errno::last());
+    }
+    Ok(lock)
 }
 fn directory(hook: u32) -> PathBuf {
     objects_dir().join(if hook == ATTACH {
@@ -275,30 +309,11 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
         return Err(EOPNOTSUPP);
     }
     let target = fdtab::pin_guest(a[0] as i32)?;
-    let root = vfs::kernel_fs_root("cgroup2").ok_or(EBADF)?;
-    let root = root.canonicalize().map_err(io)?;
-    let path = object_path(target.descriptor().as_raw_fd()).ok_or(EBADF)?;
-    let group = Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()))
-        .canonicalize()
-        .map_err(io)?;
-    if !group.is_dir() {
-        return Err(EBADF);
-    }
+    let (group, root) = cgroup_of(target.descriptor().as_raw_fd())?;
     let path = attachment(&group, &root, hook)?;
     // Serialize replacement/hierarchy checks across processes; execution sees
     // either immutable program through the atomic rename.
-    let lock = PrivateFile::allocate(|| {
-        std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(objects_dir().join("sock-create.lock"))
-    })
-    .map_err(io)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(errno::last());
-    }
+    let _lock = attachments_lock(libc::LOCK_EX)?;
     let program = if a[1] != 0 || !detach {
         Some(fdtab::pin_guest(a[1] as i32)?)
     } else {
@@ -318,17 +333,22 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     let fd = program.descriptor().as_raw_fd();
     let (header, _) = read_header(fd).ok_or(EINVAL)?;
     let expected = u32::from_ne_bytes(header._pad[..4].try_into().unwrap());
-    let ty = if hook == ATTACH { SOCK } else { 18 };
-    if header.kind != KIND_PROG
-        || header.ty != ty
-        || (expected != hook && (ty != SOCK || expected != 0))
-    {
+    let Some(ty) = prog_type(hook) else {
+        return Err(EINVAL);
+    };
+    if header.kind != KIND_PROG || header.ty != ty || !expected_ok(ty, expected, hook) {
         return Err(EINVAL);
     }
-    let file = open(Path::new(std::ffi::OsStr::from_bytes(
-        object_path(fd).ok_or(EBADF)?.as_bytes(),
-    )))?;
-    Program::read(&file)?;
+    // Socket-create and bind are the hooks this layer runs. A hook that
+    // only shares their program type, including socket-release, is
+    // recorded so a later query sees this program. It is not interpreted
+    // (#2268).
+    if matches!(hook, ATTACH | 8 | 9) {
+        let file = open(Path::new(std::ffi::OsStr::from_bytes(
+            object_path(fd).ok_or(EBADF)?.as_bytes(),
+        )))?;
+        Program::read(&file)?;
+    }
     for ancestor in group
         .ancestors()
         .skip(1)
@@ -370,6 +390,199 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     }
     std::fs::hard_link(std::ffi::OsStr::from_bytes(source.as_bytes()), &temporary).map_err(io)?;
     std::fs::rename(temporary, path).map_err(io)
+}
+
+/// Program type `attach_type_to_prog_type` requires for a cgroup hook.
+fn prog_type(hook: u32) -> Option<u32> {
+    Some(match hook {
+        0 | 1 => 8,                               // CGROUP_SKB
+        2 | 12 | 13 | 34 => SOCK,                 // CGROUP_SOCK
+        3 => 13,                                  // SOCK_OPS
+        6 => 15,                                  // CGROUP_DEVICE
+        8 | 9 | 10 | 11 | 14 | 15 | 19 | 20 | 29 | 30 | 31 | 32 | 49 | 50 | 51 | 52 | 53 => 18, // CGROUP_SOCK_ADDR
+        18 => 23,                                 // CGROUP_SYSCTL
+        21 | 22 => 25,                            // CGROUP_SOCKOPT
+        43 => 29,                                 // LSM
+        _ => return None,
+    })
+}
+
+/// `bpf_prog_attach_check_attach_type`. Socket-create still accepts the
+/// loader's unset expected type.
+fn expected_ok(ty: u32, expected: u32, hook: u32) -> bool {
+    match ty {
+        SOCK => (hook == ATTACH && expected == 0) || expected == hook,
+        18 | 25 => expected == hook,
+        _ => expected == 0 || expected == hook,
+    }
+}
+
+/// `__MAX_BPF_ATTACH_TYPE` in Linux 6.12. A known type this layer does not
+/// attach is `EOPNOTSUPP`. An unknown type is `EINVAL`.
+pub(super) fn unimplemented_attach(hook: u32) -> i64 {
+    if hook < 57 {
+        -(EOPNOTSUPP as i64)
+    } else {
+        -(EINVAL as i64)
+    }
+}
+
+/// Every cgroup attach type `prog_type` knows, including socket-release
+/// (34) and the getpeername, getsockname, LSM and UNIX hooks. Query and
+/// attach use this one set, so a type that can be recorded can be queried.
+pub(super) fn cgroup_query_type(hook: u32) -> bool {
+    prog_type(hook).is_some()
+}
+
+/// The program a completed attach stored for this cgroup and hook, if any.
+fn recorded_id(group: &Path, root: &Path, hook: u32) -> Result<Option<u32>, Errno> {
+    let path = attachment(group, root, hook)?;
+    let file = match open(&path) {
+        Ok(file) => file,
+        Err(ENOENT) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let (header, _) = read_header(file.as_raw_fd()).ok_or(EINVAL)?;
+    if header.kind != KIND_PROG {
+        return Err(EINVAL);
+    }
+    Ok(Some(header.id))
+}
+
+/// `BPF_F_QUERY_EFFECTIVE` is the program that would run: with the only
+/// supported attach mode, the nearest recorded program from this cgroup
+/// toward the root. A direct query is only this cgroup's own program.
+fn recorded_ids(group: &Path, root: &Path, hook: u32, effective: bool) -> Result<Vec<u32>, Errno> {
+    let mut ids = Vec::new();
+    if effective {
+        for dir in group.ancestors().take_while(|dir| dir.starts_with(root)) {
+            if let Some(id) = recorded_id(dir, root, hook)? {
+                ids.push(id);
+                break;
+            }
+        }
+    } else if let Some(id) = recorded_id(group, root, hook)? {
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Copy `found` into the caller's buffer. A short buffer is `ENOSPC` after
+/// the caller has already published the real count, and the ids that fit
+/// are still written (`__cgroup_bpf_query`).
+fn copy_prog_ids(
+    found: &[u32],
+    user_cnt: u32,
+    prog_ids: u64,
+    prog_attach_flags: u64,
+    flags: u32,
+) -> Result<(), Errno> {
+    if user_cnt == 0 || prog_ids == 0 || found.is_empty() {
+        return Ok(());
+    }
+    let short = (user_cnt as usize) < found.len();
+    let n = if short { user_cnt as usize } else { found.len() };
+    let bytes: Vec<u8> = found[..n].iter().flat_map(|id| id.to_ne_bytes()).collect();
+    super::super::user_memory::write_exact(prog_ids, &bytes)?;
+    if prog_attach_flags != 0 {
+        let flag_bytes: Vec<u8> = (0..n).flat_map(|_| flags.to_ne_bytes()).collect();
+        super::super::user_memory::write_exact(prog_attach_flags, &flag_bytes)?;
+    }
+    if short { Err(errno::ENOSPC) } else { Ok(()) }
+}
+
+/// `bpf_prog_query` for a cgroup target (`kernel/bpf/syscall.c`,
+/// `kernel/bpf/cgroup.c`). `sizeof(union bpf_attr)` on this ABI is 152.
+/// The id written back is the loaded object's id. A type this path does
+/// not record stays a count of zero.
+pub(super) fn query(attr: u64, size: usize, u32s: &[u32]) -> i64 {
+    const ATTR_SIZE: usize = 152;
+    const QUERY_END: usize = 64;
+    const PROG_CNT_END: usize = 28;
+    const CAP_NET_ADMIN: u32 = 12;
+    const CAP_SYS_ADMIN: u32 = 21;
+    const BPF_F_QUERY_EFFECTIVE: u32 = 1;
+    const LSM_CGROUP: u32 = 43;
+    if size > 4096 {
+        return -(errno::E2BIG as i64);
+    }
+    if size > ATTR_SIZE {
+        match super::super::user_memory::read_exact(attr + ATTR_SIZE as u64, size - ATTR_SIZE) {
+            Ok(extra) if extra.iter().all(|byte| *byte == 0) => {}
+            Ok(_) => return -(errno::E2BIG as i64),
+            Err(error) => return -(error as i64),
+        }
+    }
+    if !super::super::cred::capable(CAP_NET_ADMIN) && !super::super::cred::capable(CAP_SYS_ADMIN) {
+        return -(EPERM as i64);
+    }
+    if size < PROG_CNT_END {
+        return -(EINVAL as i64);
+    }
+    let tail = size.min(ATTR_SIZE);
+    if tail > QUERY_END {
+        let from = QUERY_END / 4;
+        let to = tail.div_ceil(4);
+        if (from..to).any(|word| u32s.get(word).copied().unwrap_or(0) != 0) {
+            return -(EINVAL as i64);
+        }
+    }
+    let hook = u32s[1];
+    let query_flags = u32s[2];
+    if query_flags & !BPF_F_QUERY_EFFECTIVE != 0 || !cgroup_query_type(hook) {
+        return -(EINVAL as i64);
+    }
+    let effective = query_flags & BPF_F_QUERY_EFFECTIVE != 0;
+    let prog_ids = u32s[4] as u64 | (u32s[5] as u64) << 32;
+    let user_cnt = u32s[6];
+    let prog_attach_flags = if size >= 40 {
+        u32s[8] as u64 | (u32s[9] as u64) << 32
+    } else {
+        0
+    };
+    let target = match fdtab::pin_guest(u32s[0] as i32) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    let (group, root) = match cgroup_of(target.descriptor().as_raw_fd()) {
+        Ok(found) => found,
+        Err(error) => return -(error as i64),
+    };
+    if effective && prog_attach_flags != 0 {
+        return -(EINVAL as i64);
+    }
+    // A non-effective LSM query that asks for ids must also ask for the
+    // per-program flags (`__cgroup_bpf_query`).
+    if hook == LSM_CGROUP
+        && !effective
+        && user_cnt != 0
+        && prog_ids != 0
+        && prog_attach_flags == 0
+    {
+        return -(EINVAL as i64);
+    }
+    let _lock = match attachments_lock(libc::LOCK_SH) {
+        Ok(lock) => lock,
+        Err(error) => return -(error as i64),
+    };
+    let found = match recorded_ids(&group, &root, hook, effective) {
+        Ok(ids) => ids,
+        Err(error) => return -(error as i64),
+    };
+    let count = found.len() as u32;
+    // Effective queries report attach_flags 0. The only recorded mode is
+    // flags 0, so a direct query does too.
+    if let Err(error) = super::super::user_memory::write_exact(attr + 12, &0u32.to_ne_bytes()) {
+        return -(error as i64);
+    }
+    if let Err(error) = super::super::user_memory::write_exact(attr + 24, &count.to_ne_bytes()) {
+        return -(error as i64);
+    }
+    match copy_prog_ids(&found, user_cnt, prog_ids, if effective { 0 } else { prog_attach_flags }, 0)
+    {
+        Ok(()) => 0,
+        Err(error) => -(error as i64),
+    }
 }
 
 pub(crate) fn check() -> Result<(), Errno> {
@@ -1393,6 +1606,208 @@ mod tests {
         assert_eq!(attach_at(target, 0, true), 0);
         close(socket(2, 2));
         close(unrelated);
+        close(target);
+    }
+
+    fn query_at(target: i64, hook: u32, cnt: u32, flags: u32, ids: *mut u32) -> (i64, u32, u32) {
+        let mut attr = [0u32; 38];
+        attr[0] = target as u32;
+        attr[1] = hook;
+        attr[2] = flags;
+        let pointer = ids as u64;
+        attr[4] = pointer as u32;
+        attr[5] = (pointer >> 32) as u32;
+        attr[6] = cnt;
+        let result = bpf([
+            PROG_QUERY,
+            attr.as_mut_ptr() as u64,
+            std::mem::size_of_val(&attr) as u64,
+            0,
+            0,
+            0,
+        ]);
+        (result, attr[6], attr[3])
+    }
+
+    /// A completed attach is visible to a later query of that cgroup and
+    /// hook. An empty cgroup is a count of zero. A bad type is `EINVAL`;
+    /// a fd that is not a cgroup is `EBADF`.
+    #[test]
+    fn a_query_returns_the_program_a_completed_attach_recorded() {
+        if fdtab::isolated_kernel_test(
+            "sys::bpf::sock_create::tests::a_query_returns_the_program_a_completed_attach_recorded",
+        ) {
+            return;
+        }
+        let (_guard, dir, target) = setup();
+        let mut ids = [0u32; 4];
+        let (empty, cnt, _) = query_at(target, ATTACH, 4, 0, ids.as_mut_ptr());
+        assert_eq!(empty, 0);
+        assert_eq!(cnt, 0);
+        assert_eq!(ids, [0; 4]);
+
+        // An unimplemented attach type is an error, so a later query is
+        // empty because nothing was attached.
+        assert_eq!(call(PROG_ATTACH, &[target as u32, 0, 99, 0]), -(EINVAL as i64));
+        assert_eq!(call(PROG_ATTACH, &[target as u32, 0, 16, 0]), -(EOPNOTSUPP as i64));
+        ids = [9; 4];
+        let (unrecorded, cnt, _) = query_at(target, 0, 4, 0, ids.as_mut_ptr());
+        assert_eq!(unrecorded, 0);
+        assert_eq!(cnt, 0);
+        assert_eq!(ids, [9; 4]);
+        let wrong = load_hook(&constant(1), SOCK, 0);
+        assert!(wrong >= 0);
+        assert_eq!(call(PROG_ATTACH, &[target as u32, wrong as u32, 0, 0]), -(EINVAL as i64));
+        let (rejected, cnt, _) = query_at(target, 0, 4, 0, ids.as_mut_ptr());
+        assert_eq!(rejected, 0);
+        assert_eq!(cnt, 0);
+        close(wrong);
+
+        for (hook, ty) in [
+            (0u32, 8u32),
+            (1, 8),
+            (ATTACH, SOCK),
+            (8, 18),
+            (9, 18),
+            (3, 13),
+            (10, 18),
+            (34, SOCK),
+            (30, 18),
+            (49, 18),
+        ] {
+            let program = load_hook(&constant(1), ty, hook);
+            assert!(program >= 0, "load {hook}: {program}");
+            let id = read_header(fdtab::pin_guest(program as i32).unwrap().descriptor().as_raw_fd())
+                .unwrap()
+                .0
+                .id;
+            assert_ne!(id, 0);
+            assert_eq!(
+                call(PROG_ATTACH, &[target as u32, program as u32, hook, 0]),
+                0
+            );
+            ids = [0; 4];
+            let (ok, cnt, flags) = query_at(target, hook, 4, 0, ids.as_mut_ptr());
+            assert_eq!(ok, 0, "query {hook}");
+            assert_eq!(cnt, 1);
+            assert_eq!(flags, 0);
+            assert_eq!(ids[0], id);
+            let (count_only, cnt, _) = query_at(target, hook, 0, 0, std::ptr::null_mut());
+            assert_eq!(count_only, 0);
+            assert_eq!(cnt, 1);
+            assert_eq!(
+                call(PROG_DETACH, &[target as u32, program as u32, hook, 0]),
+                0
+            );
+            let (gone, cnt, _) = query_at(target, hook, 4, 0, ids.as_mut_ptr());
+            assert_eq!(gone, 0);
+            assert_eq!(cnt, 0);
+            close(program);
+        }
+
+        // An instruction the interpreter rejects still records on a hook
+        // that is not executed. Socket-create keeps rejecting it.
+        let unsupported = [0x04u8, 0, 0, 0, 0, 0, 0, 0];
+        let blocked = load_hook(&unsupported, SOCK, ATTACH);
+        assert!(blocked >= 0, "load unsupported create: {blocked}");
+        assert_eq!(
+            call(PROG_ATTACH, &[target as u32, blocked as u32, ATTACH, 0]),
+            -(EOPNOTSUPP as i64)
+        );
+        let (blocked_query, cnt, _) = query_at(target, ATTACH, 4, 0, ids.as_mut_ptr());
+        assert_eq!(blocked_query, 0);
+        assert_eq!(cnt, 0);
+        close(blocked);
+        let release = load_hook(&unsupported, SOCK, 34);
+        assert!(release >= 0, "load unsupported release: {release}");
+        let release_id =
+            read_header(fdtab::pin_guest(release as i32).unwrap().descriptor().as_raw_fd())
+                .unwrap()
+                .0
+                .id;
+        assert_eq!(call(PROG_ATTACH, &[target as u32, release as u32, 34, 0]), 0);
+        ids = [0; 4];
+        let (recorded, cnt, _) = query_at(target, 34, 4, 0, ids.as_mut_ptr());
+        assert_eq!(recorded, 0);
+        assert_eq!(cnt, 1);
+        assert_eq!(ids[0], release_id);
+        assert_eq!(call(PROG_DETACH, &[target as u32, release as u32, 34, 0]), 0);
+        close(release);
+
+        let program = load(&constant(1));
+        assert!(program >= 0);
+        let id = read_header(fdtab::pin_guest(program as i32).unwrap().descriptor().as_raw_fd())
+            .unwrap()
+            .0
+            .id;
+        assert_eq!(
+            call(PROG_ATTACH, &[target as u32, program as u32, ATTACH, 0]),
+            0
+        );
+        std::fs::create_dir(dir.join("data/cgroup/sub")).unwrap();
+        let sub = fs::openat([
+            (-100i64) as u64,
+            c"/sys/fs/cgroup/sub".as_ptr() as u64,
+            0o200000 | 0o2000000,
+            0,
+            0,
+            0,
+        ]);
+        assert!(sub >= 0, "open child cgroup: {sub}");
+        ids = [0; 4];
+        let (direct, cnt, _) = query_at(sub, ATTACH, 4, 0, ids.as_mut_ptr());
+        assert_eq!(direct, 0);
+        assert_eq!(cnt, 0);
+        let (effective, cnt, _) = query_at(sub, ATTACH, 4, 1, ids.as_mut_ptr());
+        assert_eq!(effective, 0);
+        assert_eq!(cnt, 1);
+        assert_eq!(ids[0], id);
+        let mut flagged = [0u32; 38];
+        flagged[0] = sub as u32;
+        flagged[1] = ATTACH;
+        flagged[2] = 1;
+        flagged[8] = 1;
+        assert_eq!(
+            bpf([
+                PROG_QUERY,
+                flagged.as_mut_ptr() as u64,
+                std::mem::size_of_val(&flagged) as u64,
+                0,
+                0,
+                0,
+            ]),
+            -(EINVAL as i64)
+        );
+
+        let (bad_type, _, _) = query_at(target, 99, 1, 0, ids.as_mut_ptr());
+        assert_eq!(bad_type, -(EINVAL as i64));
+        let (bad_flags, _, _) = query_at(target, ATTACH, 1, 2, ids.as_mut_ptr());
+        assert_eq!(bad_flags, -(EINVAL as i64));
+        let mut short = [target as u32, ATTACH, 0, 0];
+        assert_eq!(
+            bpf([
+                PROG_QUERY,
+                short.as_mut_ptr() as u64,
+                16,
+                0,
+                0,
+                0,
+            ]),
+            -(EINVAL as i64)
+        );
+        let (bad_fd, _, _) = query_at(program, ATTACH, 1, 0, ids.as_mut_ptr());
+        assert_eq!(bad_fd, -(EBADF as i64));
+        // One recorded program cannot overflow a one-id buffer. Two ids
+        // still follow `__cgroup_bpf_query`: the real count is published
+        // by the caller, and a short buffer is ENOSPC after the ids that fit.
+        let found = [11u32, 22];
+        let mut stored = [0u32; 2];
+        let error = copy_prog_ids(&found, 1, stored.as_mut_ptr() as u64, 0, 0).unwrap_err();
+        assert_eq!(error, errno::ENOSPC);
+        assert_eq!(stored[0], 11);
+        assert_eq!(stored[1], 0);
+        close(program);
+        close(sub);
         close(target);
     }
 }
