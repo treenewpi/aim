@@ -164,7 +164,68 @@ pub fn run(log: &mut Log) -> Result<(), String> {
                 .arg(&built),
         )?;
     }
+    // The image runs this file. A zero base leaves the CC no-image hint at
+    // 0x2000000; the guest then munmaps every other mapping and scans
+    // below 4 GiB.
+    require_window_preferred_begin(&out.join("stripped/lib64/libart.so"))?;
     Ok(())
+}
+
+/// `Heap::kPreferredAllocSpaceBegin` once `ART_HEAP_REFERENCE_BASE` is
+/// `0x10000000000`: `base + 32 MiB`.
+const WINDOW_PREFERRED_BEGIN: u64 = 0x1_0002_0000_00;
+
+fn require_window_preferred_begin(path: &Path) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if contains_window_preferred_begin(&bytes) {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: Heap::kPreferredAllocSpaceBegin is not {WINDOW_PREFERRED_BEGIN:#x}. \
+         The guest would mmap at 0x2000000, munmap any other result, and scan below 4 GiB.",
+        path.display()
+    ))
+}
+
+fn contains_window_preferred_begin(bytes: &[u8]) -> bool {
+    let needle = WINDOW_PREFERRED_BEGIN.to_le_bytes();
+    if bytes.windows(needle.len()).any(|window| window == needle) {
+        return true;
+    }
+    // Inlined form from aarch64 clang: `movz Xd, #0x200, lsl #16` then
+    // `movk Xd, #0x100, lsl #32`. The low byte of each word is the
+    // register. The `movz` alone is the unpatched 0x2000000.
+    bytes.windows(8).any(|word| {
+        word[0] < 32
+            && word[0] == word[4]
+            && word[1] == 0x40
+            && word[2] == 0xa0
+            && word[3] == 0xd2
+            && word[5] == 0x20
+            && word[6] == 0xc0
+            && word[7] == 0xf2
+    })
+}
+
+#[cfg(test)]
+mod preferred_begin {
+    use super::contains_window_preferred_begin;
+
+    #[test]
+    fn the_window_pointer_is_accepted_and_the_low_hint_is_not() {
+        let mut low = vec![0u8; 16];
+        low[4..12].copy_from_slice(&0x200_0000u64.to_le_bytes());
+        assert!(!contains_window_preferred_begin(&low));
+        let mut window = vec![0u8; 16];
+        window[2..10].copy_from_slice(&super::WINDOW_PREFERRED_BEGIN.to_le_bytes());
+        assert!(contains_window_preferred_begin(&window));
+        // movz x3, #0x200, lsl #16; movk x3, #0x100, lsl #32.
+        assert!(contains_window_preferred_begin(&[
+            0x03, 0x40, 0xa0, 0xd2, 0x03, 0x20, 0xc0, 0xf2,
+        ]));
+        assert!(!contains_window_preferred_begin(&[0x03, 0x20, 0xc0, 0xf2]));
+        assert!(!contains_window_preferred_begin(&[0x00, 0x40, 0xa0, 0xd2]));
+    }
 }
 
 fn mtime(path: &Path) -> Option<i128> {

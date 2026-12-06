@@ -398,12 +398,25 @@ class Build:
 
         includes = [libcxx] + self.include_dirs()
         include_flags = " ".join(f"-I{d}" for d in includes)
+        # -D on the command line is not enough: a later module flag can
+        # replace it, and a translation unit compiled without it keeps
+        # ART_HEAP_REFERENCE_BASE at 0. Then Heap::kPreferredAllocSpaceBegin
+        # stays 0x2000000 and MemMap's low-4 GiB scan stays below 4 GiB.
+        # Darwin maps nothing there, so the guest munmaps every result and
+        # walks the hint with msync. This include wins over a -D.
+        base_header = os.path.join(self.gen, "art-heap-reference-base.h")
+        write_if_changed(
+            base_header,
+            "#undef ART_HEAP_REFERENCE_BASE\n"
+            f"#define ART_HEAP_REFERENCE_BASE {HEAP_REFERENCE_BASE}\n",
+        )
+        forced_base = f"-include {base_header}"
 
         def flags_for(module, extra=()):
             module_cflags = [f for f in self.query(module, "cflags") if f != "-Werror"]
-            cflags = " ".join(shlex.quote(f) for f in
-                              DEVICE_CFLAGS + ART_GLOBAL_CFLAGS + module_cflags + list(extra))
-            asflags = " ".join(ART_GLOBAL_ASFLAGS + self.query(module, "asflags"))
+            cflags = " ".join([forced_base] + [shlex.quote(f) for f in
+                              DEVICE_CFLAGS + ART_GLOBAL_CFLAGS + module_cflags + list(extra)])
+            asflags = " ".join([forced_base] + ART_GLOBAL_ASFLAGS + self.query(module, "asflags"))
             return {"cxx": f"{include_flags} {cflags}", "cc": f"{include_flags} {cflags}",
                     "asm": f"{include_flags} {asflags} -D__ASSEMBLY__"}
 

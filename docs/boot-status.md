@@ -1245,6 +1245,30 @@ L916236. `NETLINK_NETFILTER` (12) and `NETLINK_NFLOG` (5) are now real
 without `NLM_F_ACK` queues no ack. An ack follows only a command that
 was recorded. An unimplemented type is still an error. This has not
 been remeasured. This is not a boot.
+`bbc0ca62aed927403ccc0f60949ac34db237b7ba` was remeasured on Mac. It is
+not a boot (`boot_completed=0`, `system_server` execve enter unique=0),
+and it is not a fix for the netd status 1 stop above. dex2oat64 (host
+45967) issued `mmap(0x2000000, 0x4000000, PROT_READ|PROT_WRITE,
+MAP_FIXED_NOREPLACE|PRIVATE|ANON)` = `EEXIST`, then the same hint with
+flags `0x22` = `0x82a5424000` and a `munmap` of that return, then
+`mmap(0x3ba4a000, 0x4000000, 0x3, 0x22)` = `0x82a5424000` and another
+`munmap`, then `msync(0x3ba4a000, 0x1000, 0)` = `ENOMEM`. Later repeats
+map 64 MiB at that hint (then the hint plus 4 KiB) and always get
+`0x82a5424000`, then walk 16384 pages with `msync`. `0x2000000` is
+unpatched `Heap::kPreferredAllocSpaceBegin` (`32 * MB`), the no-boot-image
+CC path, not `LOW_MEM_START` (64 KiB). `0x3ba4a000` is the low-4 GiB
+linear scan, and the `msync` walk is that allocator's free-page probe.
+The return `0x82a5424000` is the guest arena: a hint outside the heap
+reference window is not honored. `touches_reserved` is false for
+`0x3ba4a000`, so this `ENOMEM` is not the 16 KiB-expanded reserved
+path. A patched `libart` with a nonzero `ART_HEAP_REFERENCE_BASE`
+passes `0x10002000000` instead, and the scan and the probe stay in the
+window. The build now `-include`s that base into every ART translation
+unit, after `#undef`, so a later module flag cannot leave the base at
+0, and the art node rejects a `libart.so` that does not carry
+`0x10002000000`. This does not map below 4 GiB and does not return a
+window address for a logical hint. This observation is not a proven
+cause of the no-boot. This has not been remeasured. This is not a boot.
 `crash_dump64` `ENOENT` and missing libraries stay as they were. The five
 excluded AIDL service units remain open. The pinned layer has 35
 `.apex` files and no `.capex`: 34 under `system/apex`, and
